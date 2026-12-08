@@ -20,8 +20,12 @@ Paste this into Claude Code:
 
 > Install the paper-writing tools from https://github.com/mfarachcolton/claude-paper-tools and follow INSTALL.md there.
 
-Claude clones this repository and walks you through the rest. On a Mac you can instead clone it and run
-`zsh "Install Paper Tools.command"`. Linux works too, after Claude adapts the Mac-only parts (see
+Claude clones this repository and walks you through the rest. Or run this in Terminal (it also updates):
+
+```
+curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/main/install.sh | sh
+```
+ Linux works too, after Claude adapts the Mac-only parts (see
 [INSTALL.md](INSTALL.md)). Overleaf sync needs an Overleaf plan with
 [Git integration](https://www.overleaf.com/learn/how-to/Git_integration).
 
