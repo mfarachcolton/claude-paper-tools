@@ -32,3 +32,7 @@ To update later, tell Claude: *"Update the paper tools in ~/ClaudePaperTools."*
 - Your Overleaf token and cookie are kept only in `~/.overleaf-sync/secrets.env` (and in iCloud Drive >
   OverleafSync if you use iCloud). Nothing here sends them anywhere but Overleaf.
 - The dblp bridge listens only on 127.0.0.1 and fetches only from dblp.org.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
