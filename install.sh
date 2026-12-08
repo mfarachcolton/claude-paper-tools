@@ -13,7 +13,7 @@ command -v git >/dev/null 2>&1 || {
 if [ -d "$DIR/.git" ]; then echo "Updating $DIR"; git -C "$DIR" pull --ff-only -q
 else echo "Downloading to $DIR"; git clone -q "$REPO" "$DIR"; fi
 if [ "$(uname)" = Darwin ]; then
-  if [ -r /dev/tty ]; then exec zsh "$DIR/Install Paper Tools.command" </dev/tty
+  if (: </dev/tty) 2>/dev/null; then exec zsh "$DIR/Install Paper Tools.command" </dev/tty
   else exec zsh "$DIR/Install Paper Tools.command" --no-prompt; fi
 else
   echo
