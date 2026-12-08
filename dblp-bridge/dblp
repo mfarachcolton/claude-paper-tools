@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""dblp: get BibTeX / search results from dblp.org through your own browser.
+
+dblp.org sits behind an Anubis proof-of-work check that scripts can't pass.
+Your real Safari passes it automatically, so this tool hands URLs to a
+Tampermonkey userscript running in a dblp.org tab, and gets the text back.
+
+    dblp bib conf/stoc/Naor96 journals/jacm/X99 ...   BibTeX for dblp keys/URLs
+    dblp search "history independent hash" -n 5 [--bib] [--json]
+    dblp get https://dblp.org/...                     raw fetch of any dblp.org URL
+    dblp status | install | serve
+
+Plumbing: `serve` runs a tiny broker on 127.0.0.1 (auto-started by the other
+commands). The userscript long-polls it for URLs, fetches them same-origin
+from the dblp tab, and posts the responses back. Results are cached on disk.
+"""
+import argparse, hashlib, json, os, re, subprocess, sys, threading, time
+import urllib.error, urllib.parse, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CACHE = Path.home() / ".cache" / "dblp-bridge"
+PORT = int(os.environ.get("DBLP_BRIDGE_PORT", "8765"))
+BASE = f"http://127.0.0.1:{PORT}"
+UA = "Mozilla/5.0 (Macintosh) dblp-bridge"
+CHALLENGE = "Making sure you"  # title of the Anubis interstitial
+BIB_TTL, SEARCH_TTL = 30 * 86400, 86400
+LEASE_SECS, IDLE_EXIT_SECS = 25, 4 * 3600
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr)
+
+
+def die(msg):
+    eprint(f"dblp: {msg}")
+    sys.exit(1)
+
+
+# --------------------------------------------------------------------- broker
+class Broker:
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.queue, self.jobs = [], {}
+        self.polling, self.last_seen, self.last_activity = 0, 0.0, time.time()
+        self.seq = 0
+
+    def alive(self):
+        return self.polling > 0 or time.time() - self.last_seen < 5
+
+
+B = Broker()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body=b"", ctype="application/json"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body(self):
+        return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+    def host_ok(self):  # refuse DNS-rebinding style requests
+        return self.headers.get("Host", "") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+
+    def do_GET(self):
+        if not self.host_ok():
+            return self.send(403, {"error": "bad host"})
+        B.last_activity = time.time()
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/status":
+            with B.cv:
+                return self.send(200, {"alive": B.alive(), "queued": len(B.queue)})
+        if u.path == "/dblp-bridge.user.js":
+            return self.send(200, (HERE / "dblp-bridge.user.js").read_bytes(),
+                             "text/javascript; charset=utf-8")
+        if u.path == "/next":
+            job = None
+            with B.cv:
+                B.polling += 1
+                try:
+                    deadline = time.time() + 20
+                    while not B.queue and time.time() < deadline:
+                        B.cv.wait(deadline - time.time())
+                    while B.queue and job is None:
+                        job = B.jobs.get(B.queue.pop(0))
+                    if job:
+                        job["leased_at"] = time.time()
+                finally:
+                    B.polling -= 1
+                    B.last_seen = time.time()
+            if job:
+                return self.send(200, {"id": job["id"], "url": job["url"]})
+            return self.send(204)
+        self.send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self.host_ok():
+            return self.send(403, {"error": "bad host"})
+        B.last_activity = time.time()
+        u = urllib.parse.urlparse(self.path)
+        data = self.body()
+        if u.path == "/result":
+            q = urllib.parse.parse_qs(u.query)
+            with B.cv:
+                job = B.jobs.get(q["id"][0])
+                if job and job["result"] is None:
+                    status = q["status"][0]
+                    if status == "challenge" and job["attempts"] < 3:
+                        job["attempts"] += 1  # tab is re-solving Anubis; retry afterwards
+                        job["leased_at"] = None
+                        B.queue.append(job["id"])
+                        B.cv.notify_all()
+                    else:
+                        job["result"] = {"status": status,
+                                         "retry_after": q.get("retry_after", [""])[0],
+                                         "body": data.decode("utf-8", "replace")}
+                        job["done"].set()
+            return self.send(200, {})
+        if u.path == "/fetch":
+            req = json.loads(data)
+            p = urllib.parse.urlparse(req["url"])
+            if p.scheme != "https" or p.hostname != "dblp.org":
+                return self.send(400, {"error": "only https://dblp.org/ URLs"})
+            with B.cv:
+                B.seq += 1
+                job = {"id": f"{int(time.time())}-{B.seq}", "url": req["url"], "done": threading.Event(),
+                       "result": None, "attempts": 0, "leased_at": None}
+                B.jobs[job["id"]] = job
+                B.queue.append(job["id"])
+                B.cv.notify_all()
+            deadline = time.time() + float(req.get("timeout", 60))
+            while time.time() < deadline and not job["done"].wait(2):
+                with B.cv:  # a poll that was handed the job but died (tab reloaded/closed)
+                    la = job["leased_at"]
+                    if la and time.time() - la > LEASE_SECS and job["attempts"] < 3:
+                        job["attempts"] += 1
+                        job["leased_at"] = None
+                        B.queue.append(job["id"])
+                        B.cv.notify_all()
+            with B.cv:
+                B.jobs.pop(job["id"], None)
+                if job["id"] in B.queue:
+                    B.queue.remove(job["id"])
+            if job["result"] is None:
+                return self.send(504, {"error": "timeout: browser tab did not answer"})
+            return self.send(200, job["result"])
+        self.send(404, {"error": "not found"})
+
+
+def serve():
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    srv.daemon_threads = True
+
+    def idle_watch():
+        while True:
+            time.sleep(60)
+            if time.time() - B.last_activity > IDLE_EXIT_SECS:
+                os._exit(0)
+    threading.Thread(target=idle_watch, daemon=True).start()
+    srv.serve_forever()
+
+
+# --------------------------------------------------------------------- client
+def call(method, path, payload=None, timeout=10):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"null")
+
+
+def broker_status():
+    try:
+        return call("GET", "/status", timeout=2)
+    except Exception:
+        return None
+
+
+def ensure_broker():
+    st = broker_status()
+    if st:
+        return st
+    CACHE.mkdir(parents=True, exist_ok=True)
+    log = open(CACHE / "server.log", "ab")
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "serve"], stdin=subprocess.DEVNULL,
+                     stdout=log, stderr=log, start_new_session=True)
+    for _ in range(30):
+        time.sleep(0.2)
+        st = broker_status()
+        if st:
+            return st
+    die(f"could not start broker (see {CACHE / 'server.log'})")
+
+
+def ensure_browser(st, wait=90):
+    if st["alive"]:
+        return
+    app = os.environ.get("DBLP_BROWSER", "Safari")
+    eprint(f"dblp: no browser tab connected; opening dblp.org in {app} (background)...")
+    subprocess.run(["open", "-g", "-a", app, "https://dblp.org/"])
+    end = time.time() + wait
+    while time.time() < end:
+        time.sleep(1)
+        st = broker_status()
+        if st and st["alive"]:
+            return
+    die("no dblp.org tab connected. Is the Tampermonkey script installed and enabled? Try `dblp install`.")
+
+
+def direct(url):
+    """Try a plain request first, in case dblp ever stops challenging scripts."""
+    marker = CACHE / "direct_blocked"
+    if marker.exists() and time.time() - marker.stat().st_mtime < 3600:
+        return None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=10) as r:
+            text = r.read().decode("utf-8", "replace")
+            if r.status == 200 and CHALLENGE not in text[:2000]:
+                return text
+    except Exception:
+        pass
+    CACHE.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    return None
+
+
+def via_browser(url):
+    st = ensure_broker()
+    ensure_browser(st)
+    for _ in range(6):
+        try:
+            res = call("POST", "/fetch", {"url": url, "timeout": 60}, timeout=75)
+        except urllib.error.HTTPError as e:
+            die(f"{url}: {e.read().decode()[:200]}")
+        s = res["status"]
+        if s == "200" and CHALLENGE in res["body"][:2000]:
+            die("the dblp tab returned dblp's bot-check page instead of data. Reload the dblp.org tab, "
+                "and make sure the Tampermonkey 'dblp bridge' script is version 1.1 or later (`dblp install`).")
+        if s == "200":
+            return res["body"]
+        if s == "429":
+            wait = int(res["retry_after"]) if res["retry_after"].isdigit() else 10
+            eprint(f"dblp: rate limited, waiting {wait}s")
+            time.sleep(wait)
+            continue
+        if s == "404":
+            return None
+        die(f"{url}: status {s} {res['body'][:200]}")
+    die(f"{url}: still rate limited")
+
+
+def fetch(url, ttl):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    f = CACHE / (hashlib.sha1(url.encode()).hexdigest() + ".txt")
+    if f.exists() and time.time() - f.stat().st_mtime < ttl:
+        return f.read_text()
+    text = direct(url)
+    if text is None:
+        text = via_browser(url)
+    if text is not None:
+        f.write_text(text)
+    return text
+
+
+# ------------------------------------------------------------------- commands
+def bib_url(arg, param):
+    a = arg.strip()
+    if a.startswith("http"):
+        path = re.sub(r"\.(html|xml|json|bib)$", "", urllib.parse.urlparse(a).path)
+    else:
+        path = "/rec/" + re.sub(r"^(DBLP:|/)", "", a)
+        path = re.sub(r"\.(html|xml|json|bib)$", "", path)
+    return f"https://dblp.org{path}.bib" + (f"?param={param}" if param is not None else "")
+
+
+def cmd_bib(args):
+    rc = 0
+    for k in args.keys:
+        text = fetch(bib_url(k, args.param), BIB_TTL)
+        if text is None:
+            eprint(f"dblp: not found: {k}")
+            rc = 1
+        else:
+            print(text.strip() + "\n")
+    return rc
+
+
+def cmd_search(args):
+    q = urllib.parse.urlencode({"q": args.query, "format": "json", "h": args.n})
+    data = json.loads(fetch(f"https://dblp.org/search/publ/api?{q}", SEARCH_TTL))
+    if args.json:
+        print(json.dumps(data, indent=1))
+        return 0
+    hits = data["result"]["hits"].get("hit", [])
+    for h in hits:
+        i = h["info"]
+        au = i.get("authors", {}).get("author", [])
+        au = [au] if isinstance(au, dict) else au
+        names = ", ".join(a["text"] for a in au[:4]) + (" et al." if len(au) > 4 else "")
+        print(f"{i['key']}  [{i.get('year', '?')} {i.get('venue', '')}]  {names}: {i.get('title', '')}")
+        if args.bib:
+            print(fetch(bib_url(i["key"], None), BIB_TTL).strip() + "\n")
+    if not hits:
+        eprint("dblp: no hits")
+    return 0
+
+
+def cmd_get(args):
+    text = fetch(args.url, SEARCH_TTL)
+    print(text if text is not None else "", end="")
+    return 0 if text is not None else 1
+
+
+def cmd_status(_):
+    st = broker_status()
+    print("broker:", "running" if st else "not running",
+          "| browser tab:", "connected" if st and st["alive"] else "not connected")
+    return 0
+
+
+def cmd_install(_):
+    ensure_broker()
+    url = f"{BASE}/dblp-bridge.user.js"
+    print(f"Opening {url} in Safari; Tampermonkey should offer to install it.\n"
+          f"If it just shows text, copy {HERE / 'dblp-bridge.user.js'} into Tampermonkey > Create new script.")
+    subprocess.run(["open", "-a", os.environ.get("DBLP_BROWSER", "Safari"), url])
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("bib", help="BibTeX for dblp keys (conf/stoc/Naor96, DBLP:... ) or URLs")
+    s.add_argument("keys", nargs="+")
+    s.add_argument("--param", type=int, help="dblp ?param= bib style (0/1/2)")
+    s.set_defaults(fn=cmd_bib)
+    s = sub.add_parser("search", help="search publications")
+    s.add_argument("query")
+    s.add_argument("-n", type=int, default=10)
+    s.add_argument("--bib", action="store_true", help="also print BibTeX for each hit")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_search)
+    s = sub.add_parser("get", help="raw fetch of a dblp.org URL")
+    s.add_argument("url")
+    s.set_defaults(fn=cmd_get)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    sub.add_parser("install", help="open the userscript install page").set_defaults(fn=cmd_install)
+    sub.add_parser("serve", help="run the broker (auto-started)").set_defaults(fn=lambda a: serve())
+    args = p.parse_args()
+    sys.exit(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1000 @@
+#!/bin/zsh
+# overleaf-sync — auto-discover, clone and continuously sync Overleaf projects on macOS.
+#
+# Triggered by Claude Code hooks (terminal, VS Code, JetBrains, Claude Desktop's Code tab)
+# and by a launchd agent that runs every SYNC_INTERVAL seconds. Settings, secrets and the
+# "deleted projects" list live in iCloud Drive/OverleafSync so every Mac shares them.
+# Only projects edited on Overleaf within MAX_AGE_DAYS are kept locally; older copies are
+# moved to the Trash once everything in them is on Overleaf, and come back if edited again.
+#
+# Commands:  install | uninstall | status | discover | sync [folder] (no folder: all + discover) | restore [name|id] | recent [days]
+#            set-token [--clipboard|VALUE] | set-cookie [--clipboard|VALUE]
+# Internal:  hook start|prompt|stop | tick | credential get
+
+emulate zsh
+setopt pipefail no_nomatch
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"
+export GIT_TERMINAL_PROMPT=0 LC_ALL=en_US.UTF-8
+# Our own git config: ~/.gitconfig may live in iCloud Drive, which the background agent can't read.
+export GIT_CONFIG_GLOBAL="$HOME/.overleaf-sync/gitconfig"
+# Apple's /usr/bin/git is an xcrun shim that now and then stalls for minutes when run from
+# launchd, while this script holds the sync lock. Run the real binary; its path is cached.
+_git_real() {
+  local c="$HOME/.overleaf-sync/state/git_path" g
+  [[ -f $c ]] && g=$(<$c)
+  if [[ ! -x $g ]]; then
+    if [[ -x /opt/homebrew/bin/git ]]; then g=/opt/homebrew/bin/git
+    else g=$(/usr/bin/xcrun --find git 2>/dev/null); fi
+    [[ -x $g ]] || g=/usr/bin/git
+    mkdir -p "${c:h}" && print -r -- "$g" > "$c"
+  fi
+  print -r -- "$g"
+}
+GIT_REAL=$(_git_real)
+git() { command "$GIT_REAL" "$@"; }
+ugit() { env -u GIT_CONFIG_GLOBAL "$GIT_REAL" "$@"; }   # git against your real ~/.gitconfig
+
+SCRIPT_VERSION=3
+SELF=${0:A}
+TAB=$'\t'
+ICLOUD_ROOT="$HOME/Library/Mobile Documents/com~apple~CloudDocs"
+ICLOUD_DIR="$ICLOUD_ROOT/OverleafSync"
+HOME_DIR="$HOME/.overleaf-sync"
+BIN="$HOME_DIR/bin/overleaf-sync"
+STATE="$HOME_DIR/state"
+KNOWN="$STATE/known.tsv"
+LOG="$HOME_DIR/sync.log"
+LOCKDIR="$HOME_DIR/lock"
+LABEL="com.overleaf-sync.agent"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+GIT_HOST="git.overleaf.com"
+WEB="https://www.overleaf.com"
+UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) overleaf-sync/$SCRIPT_VERSION"
+
+# ---- defaults (override in config.env) -------------------------------------------------
+OVERLEAF_DIR="$HOME/Overleaf"
+SYNC_INTERVAL=120
+ACTIVE_HOURS=8
+QUIET_SECONDS=20
+DISCOVER_MINUTES=15
+PROMPT_WAIT_SECONDS=8
+MAX_AGE_DAYS=90
+AUTO_DISCOVER_MINUTES=60
+FORCE_ID=""
+OVERLEAF_GIT_TOKEN=""
+OVERLEAF_SESSION=""
+
+# ---- small helpers ---------------------------------------------------------------------
+now()    { date +%s; }
+mtime()  { stat -f %m "$1" 2>/dev/null || print 0; }
+log()    { print -r -- "$(date '+%F %T') [$$] $*" >> "$LOG"; }
+notify() { osascript -e "display notification \"${1//\"/\\\"}\" with title \"Overleaf Sync\"" >/dev/null 2>&1; }
+ensure_dirs() { mkdir -p "$HOME_DIR/bin" "$STATE/active" "$STATE/conflicts" "$STATE/autoresolved"; }
+spawn()  { nohup "$BIN" "$@" </dev/null >/dev/null 2>&1 &! }
+
+load_config() {
+  ensure_dirs
+  [[ -f "$HOME_DIR/config.env" ]]  && source "$HOME_DIR/config.env"
+  [[ -f "$HOME_DIR/secrets.env" ]] && source "$HOME_DIR/secrets.env"
+  OVERLEAF_DIR=${OVERLEAF_DIR/#\~/$HOME}
+}
+
+ignored_path() {   # shared across Macs when iCloud Drive is available
+  if [[ -d "$ICLOUD_ROOT" ]]; then mkdir -p "$ICLOUD_DIR"; print -r -- "$ICLOUD_DIR/ignored.tsv"
+  else print -r -- "$HOME_DIR/ignored.tsv"; fi
+}
+
+keep_path() {   # projects you restored on purpose: never removed for being old
+  if [[ -d "$ICLOUD_ROOT" ]]; then mkdir -p "$ICLOUD_DIR"; print -r -- "$ICLOUD_DIR/keep.tsv"
+  else print -r -- "$HOME_DIR/keep.tsv"; fi
+}
+
+# Every list this script writes starts with a header line, so a correct list is never 0 bytes:
+# an empty file means something went wrong (e.g. an iCloud file that failed to download).
+IGN_HEADER="# overleaf-sync: projects deleted locally (id, name, when) — not cloned again unless edited on Overleaf after that"
+KEEP_HEADER="# overleaf-sync: projects restored on purpose (id, name) — never removed for age"
+
+read_shared() {   # copy list $1 to $2. Fails (no $2) if $1 exists but can't be read in full,
+                  # e.g. an evicted ("dataless") iCloud file that won't download: never read that as empty
+  local f=$1 out=$2 i
+  rm -f "$out"
+  [[ -e $f || -L $f ]] || { : > "$out"; return 0; }
+  if [[ $(stat -f %Sf "$f" 2>/dev/null) == *dataless* ]]; then
+    brctl download "$f" >/dev/null 2>&1
+    for (( i = 0; i < 30; i++ )); do [[ $(stat -f %Sf "$f" 2>/dev/null) == *dataless* ]] || break; sleep 1; done
+  fi
+  cat -- "$f" > "$out.part" 2>>"$LOG" && mv "$out.part" "$out" && return 0
+  rm -f "$out.part"; return 1
+}
+
+has_entries() { grep -v -e '^[[:space:]]*$' -e '^#' "$1" 2>/dev/null | grep -q .; }   # any non-comment line
+
+put_shared() {   # install new list $1 as $2 (and as mirror $3 if given); never an empty file
+  local new=$1 dest=$2 mirror=$3
+  [[ -s $new ]] || { log "refusing to write an empty ${dest:t}"; return 1; }
+  if ! cmp -s "$new" "$dest" 2>/dev/null; then
+    cp "$new" "$dest.tmp" 2>>"$LOG" && mv "$dest.tmp" "$dest" 2>>"$LOG" ||
+      { rm -f "$dest.tmp" 2>/dev/null; log "could not write ${dest:t}; will retry next discovery"; return 1; }
+  fi
+  [[ -n $mirror ]] && ! cmp -s "$new" "$mirror" 2>/dev/null && cp "$new" "$mirror"
+  return 0
+}
+
+retire_dir() {   # move a project out of OVERLEAF_DIR: to the Trash, or (if macOS blocks that
+                 # from the background agent) to $HOME_DIR/retired, which is emptied after 30 days
+  local d=$1 dest="$HOME/.Trash/${1:t}"
+  [[ -e $dest ]] && dest="$dest $(date +%F-%H%M%S)"
+  mv "$d" "$dest" 2>/dev/null && return 0
+  mkdir -p "$HOME_DIR/retired"; dest="$HOME_DIR/retired/${d:t} $(date +%F-%H%M%S)"
+  mv "$d" "$dest" 2>>"$LOG" && touch "$dest" && return 0
+  log "could not move “${d:t}” out of $OVERLEAF_DIR"; return 1
+}
+
+has_local_work() {   # uncommitted/unpushed changes, a conflict, or touched within ACTIVE_HOURS
+  local d=$1 id=$2 a="$STATE/active/$2"
+  [[ -f $STATE/conflicts/$id ]] && return 0
+  [[ -n $(git -C "$d" status --porcelain 2>/dev/null) ]] && return 0
+  (( $(git -C "$d" rev-list --count '@{u}..HEAD' 2>/dev/null || print 1) > 0 )) && return 0
+  [[ -f $a ]] && (( $(now) - $(mtime "$a") < ACTIVE_HOURS * 3600 ))
+}
+
+rotate_log() {
+  [[ -f "$LOG" ]] && (( $(stat -f %z "$LOG") > 1000000 )) && tail -n 2000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+}
+
+jxa() {  # run JavaScript-for-Automation read from stdin (built into macOS; no python/jq needed)
+  local f="$STATE/.jxa.$$.js" rc
+  cat > "$f"; osascript -l JavaScript "$f" "$@"; rc=$?; rm -f "$f"; return $rc
+}
+
+# ---- locking (one worker at a time) ----------------------------------------------------
+acquire_lock() {
+  local max=${1:-0} waited=0 p stale
+  while ! mkdir "$LOCKDIR" 2>/dev/null; do
+    p=$(cat "$LOCKDIR/pid" 2>/dev/null); stale=0
+    if [[ -n $p ]]; then kill -0 "$p" 2>/dev/null || stale=1
+    elif (( $(now) - $(mtime "$LOCKDIR") > 10 )); then stale=1; fi
+    if (( stale )); then rm -rf "$LOCKDIR"; continue; fi
+    (( waited >= max )) && return 1
+    sleep 1; waited=$(( waited + 1 ))
+  done
+  print $$ > "$LOCKDIR/pid"
+}
+release_lock() {   # only the top-level process (not a sync subshell) releases the lock
+  (( ZSH_SUBSHELL == 0 )) || return 0
+  [[ "$(cat "$LOCKDIR/pid" 2>/dev/null)" == "$$" ]] && rm -rf "$LOCKDIR"
+}
+
+# ---- git helpers -----------------------------------------------------------------------
+repo_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null; }
+
+is_overleaf_repo() {   # prints the Overleaf project id
+  local url
+  url=$(git -C "$1" config --get remote.origin.url 2>/dev/null) || return 1
+  [[ $url == *"$GIT_HOST/"* ]] || return 1
+  url=${url%/}; url=${url##*/}; print -r -- "${url%.git}"
+}
+
+write_excludes() {   # local-only ignore rules (NOT a .gitignore, which would be pushed to Overleaf)
+  local ex="$1/.git/info/exclude"
+  grep -q 'overleaf-sync' "$ex" 2>/dev/null && return 0
+  mkdir -p "${ex:h}"
+  cat >> "$ex" <<'EOF'
+# --- overleaf-sync: local-only files that must never be pushed to Overleaf ---
+*.aux
+*.auxlock
+*.bbl
+*.bcf
+*.blg
+*.dvi
+*.fdb_latexmk
+*.fls
+*.lof
+*.log
+*.lot
+*.nav
+*.out
+*.run.xml
+*.snm
+*.synctex
+*.synctex.gz
+*.synctex(busy)
+*.toc
+*.vrb
+*.xdv
+*-blx.bib
+_minted*/
+.latexmk/
+build/
+out/
+.DS_Store
+.vscode/
+.idea/
+.claude/
+CLAUDE.md
+EOF
+}
+
+drop_build_pdfs() {   # an untracked foo.pdf next to foo.tex is compiler output: unstage + exclude it
+  local f
+  git diff --cached --name-only --diff-filter=A -z -- '*.pdf' | while IFS= read -r -d '' f; do
+    if [[ -f "${f:r}.tex" ]]; then
+      git reset -q -- "$f"
+      print -r -- "/$f" >> .git/info/exclude
+    fi
+  done
+}
+
+recently_modified() {   # true if the user is mid-edit (a file the sync would commit changed in the last QUIET_SECONDS)
+  # Only files git would push count (modified or new, not ignored or excluded), so LaTeX build
+  # outputs (.aux, .log, the compiled PDF, ...) don't hold the sync back on every recompile.
+  local cutoff=$(( $(now) - QUIET_SECONDS )) f
+  local -a files
+  files=("${(@0)$(git ls-files -z -m -o --exclude-standard 2>/dev/null)}")
+  for f in "${files[@]}"; do
+    [[ -n $f && -e $f ]] || continue
+    (( $(mtime "$f") > cutoff )) && return 0
+  done
+  return 1
+}
+
+set_conflict() {
+  local f="$STATE/conflicts/$1"
+  [[ -f $f ]] && return 0
+  print -r -- "$2" > "$f"
+  log "CONFLICT in $2 — sync paused for this project"
+  notify "Sync conflict in “${2:t}”. Ask Claude to resolve it."
+}
+clear_conflict() { rm -f "$STATE/conflicts/$1"; }
+
+# A rebase stopped on conflicts: someone edited the same lines on Overleaf and here.
+# Resolve each clash in favour of Overleaf (a co-author's edit is never lost), keep every
+# non-clashing change from both sides, and save the local copy of each clashing file so the
+# local edit can be put back by hand (Claude is told about it on the next prompt).
+# Gives up (returns 1, caller aborts and pauses) on anything but plain text edits on both sides.
+auto_resolve() {   # $1 = id, $2 = dir; cwd is the repo, a rebase is in progress
+  local id=$1 dir=$2 g f n=0 stamp=$(date +%Y%m%d-%H%M%S)
+  local save="$STATE/autoresolved/$id-$stamp" rec="$STATE/autoresolved/$id"
+  local -a files saved
+  g=$(git rev-parse --git-dir)
+  while [[ -d $g/rebase-merge || -d $g/rebase-apply ]]; do
+    (( ++n > 50 )) && return 1
+    files=("${(@f)$(git diff --name-only --diff-filter=U)}")
+    files=(${files:#})
+    if (( ${#files} )); then
+      for f in $files; do
+        # need base (1), Overleaf (2) and local (3) versions of a text file
+        [[ $(git ls-files -u -- "$f" | awk '{print $3}' | sort -u | tr -d '\n') == 123 ]] || return 1
+        git show ":3:$f" | grep -qI . 2>/dev/null || [[ -z $(git show ":3:$f") ]] || return 1
+        mkdir -p "$save/${f:h}"
+        git show ":3:$f" > "$save/$f.local"    || return 1
+        git show ":2:$f" > "$save/$f.overleaf" || return 1
+        git show ":1:$f" > "$save/.base"       || return 1
+        git merge-file -p --ours "$save/$f.overleaf" "$save/.base" "$save/$f.local" > "$f"
+        (( $? > 127 )) && return 1
+        rm -f "$save/.base"
+        git add -- "$f" || return 1
+        saved+=("$f")
+      done
+    fi
+    GIT_EDITOR=true git rebase --continue >/dev/null 2>&1 || {
+      [[ -n $(git diff --name-only --diff-filter=U) ]] && continue
+      # nothing left to commit for this step (Overleaf already had it): skip it
+      git rebase --skip >/dev/null 2>&1 || return 1
+    }
+  done
+  saved=(${(u)saved})
+  { print -r -- "$dir"; print -r -- "$save"; print -l -- $saved; } > "$rec"
+  log "AUTO-RESOLVED conflict in $dir: kept Overleaf's version of clashing lines in ${(j:, :)saved}; local copies in $save"
+  notify "“${dir:t}”: edits clashed with Overleaf. Kept Overleaf's lines; your version is saved — ask Claude to put it back."
+  return 0
+}
+
+sync_repo() {   # $1 = repo dir, $2 = tick|now. Commit local edits, rebase on Overleaf, push.
+  local dir=$1 mode=${2:-now} id name g up
+  id=$(is_overleaf_repo "$dir") || return 0
+  name=${dir:t}
+  cd "$dir" || return 1
+  g=$(git rev-parse --git-dir)
+  if [[ -d $g/rebase-merge || -d $g/rebase-apply || -f $g/MERGE_HEAD ]]; then
+    set_conflict "$id" "$dir"; return 1
+  fi
+  write_excludes "$dir"
+  local clash; clash=$(git ls-files | tr '[:upper:]' '[:lower:]' | sort | uniq -d | head -1)
+  if [[ -n $clash ]]; then   # macOS can't hold both files; syncing would overwrite one on Overleaf
+    if [[ ! -f $STATE/clash-$id ]]; then
+      touch "$STATE/clash-$id"; log "$name: files differing only in case ($clash); not syncing"
+      notify "“$name” has files whose names differ only in capitalization. It won't sync; rename one on Overleaf."
+    fi
+    return 1
+  fi
+  rm -f "$STATE/clash-$id"
+  [[ $mode == tick ]] && recently_modified && { log "$name: edits in progress, will retry"; return 0; }
+
+  if [[ -n $(git status --porcelain) ]]; then
+    local -a ident=()
+    [[ -z $(git config user.email) ]] && ident=(-c "user.name=$(id -F)" -c "user.email=$USER@$(hostname -s)")
+    git add -A && drop_build_pdfs
+    if ! git diff --cached --quiet; then
+      git "${ident[@]}" commit -q -m "Synced from $(scutil --get ComputerName 2>/dev/null || hostname -s)" \
+        || { log "$name: commit failed"; return 1; }
+      log "$name: committed local changes"
+    fi
+    touch "$STATE/active/$id"
+  fi
+
+  up=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || up=origin/master
+  git fetch -q origin 2>>"$LOG" || { log "$name: fetch failed (offline?)"; return 1; }
+  if ! git rebase -q "$up" >/dev/null 2>&1; then
+    if ! auto_resolve "$id" "$dir"; then
+      git rebase --abort >/dev/null 2>&1
+      set_conflict "$id" "$dir"; return 1
+    fi
+  fi
+  if (( $(git rev-list --count "$up..HEAD") > 0 )); then
+    git push -q origin "HEAD:${up#origin/}" 2>>"$LOG" || { log "$name: push rejected, retrying next pass"; return 1; }
+    log "$name: pushed to Overleaf"
+  fi
+  clear_conflict "$id"
+}
+
+needs_sync() {   # dirty, unpushed, or recently worked on
+  [[ -n $(git -C "$1" status --porcelain 2>/dev/null) ]] && return 0
+  [[ $(git -C "$1" status -sb 2>/dev/null | head -1) == *ahead* ]] && return 0
+  local a="$STATE/active/$2"
+  [[ -f $a ]] && (( $(now) - $(mtime "$a") < ACTIVE_HOURS * 3600 ))
+}
+
+sync_all() {
+  local d id
+  for d in "$OVERLEAF_DIR"/*(N/); do
+    id=$(is_overleaf_repo "$d") || continue
+    needs_sync "$d" "$id" && ( sync_repo "$d" "$1" )
+  done
+}
+
+# ---- Overleaf project list (unofficial: uses your browser session cookie) --------------
+parse_projects() {
+  jxa "$1" <<'JS'
+ObjC.import('Foundation');
+function run(argv) {
+  const s = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+  if (!s || s.isNil()) throw new Error('unreadable response');
+  const text = s.js.trim();
+  let data;
+  if (text.startsWith('{') || text.startsWith('[')) {
+    data = JSON.parse(text);
+  } else {
+    const tag = text.match(/<meta[^>]*name="ol-prefetchedProjectsBlob"[^>]*>/);
+    if (!tag) throw new Error('project list not found in page');
+    const c = tag[0].match(/content="([^"]*)"/);
+    data = JSON.parse(c[1].replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'")
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+  }
+  const list = Array.isArray(data) ? data : (data.projects || []);
+  const out = [];
+  for (const p of list) {
+    const id = p.id || p._id;
+    if (!id || p.archived === true || p.trashed === true) continue;
+    let t = 0;
+    if (typeof p.lastUpdated === 'number') t = p.lastUpdated > 1e12 ? p.lastUpdated / 1000 : p.lastUpdated;
+    else if (p.lastUpdated) t = Date.parse(p.lastUpdated) / 1000;
+    t = isNaN(t) ? 0 : Math.floor(t);
+    out.push(id + '\t' + String(p.name || id).replace(/[\t\r\n]/g, ' ') + '\t' + t);
+  }
+  return out.join('\n');
+}
+JS
+}
+
+save_secrets() {
+  ( umask 077
+    { print -r -- "OVERLEAF_GIT_TOKEN='$OVERLEAF_GIT_TOKEN'"
+      print -r -- "OVERLEAF_SESSION='$OVERLEAF_SESSION'"; } > "$HOME_DIR/secrets.env.tmp" &&
+    mv "$HOME_DIR/secrets.env.tmp" "$HOME_DIR/secrets.env" )
+  if [[ -d "$ICLOUD_ROOT" ]]; then
+    mkdir -p "$ICLOUD_DIR"; cp -p "$HOME_DIR/secrets.env" "$ICLOUD_DIR/secrets.env" 2>/dev/null
+  fi
+}
+
+fetch_projects() {   # -> $STATE/projects.tsv ; rc 0 ok, 2 no cookie, 3 auth, 4 offline, 5 format
+  [[ -n $OVERLEAF_SESSION ]] || return 2
+  local jar="$STATE/.jar.$$" raw="$STATE/.raw.$$" code url v rc=5
+  for url in "$WEB/project" "$WEB/user/projects"; do   # dashboard first: it carries lastUpdated
+    rm -f "$jar" "$raw"
+    code=$(curl -sS -m 30 -A "$UA" -o "$raw" -w '%{http_code}' -c "$jar" \
+                -b "overleaf_session2=$OVERLEAF_SESSION" "$url" 2>>"$LOG")
+    case $code in
+      200) if parse_projects "$raw" > "$STATE/projects.tsv" 2>>"$LOG"; then
+             v=$(awk '$6=="overleaf_session2"{v=$7} END{print v}' "$jar" 2>/dev/null)
+             [[ -n $v && $v != "$OVERLEAF_SESSION" ]] && { OVERLEAF_SESSION=$v; save_secrets; }
+             rc=0; break
+           fi ;;
+      000) rc=4; break ;;
+      301|302|303|401|403) rc=3; break ;;
+    esac
+  done
+  rm -f "$jar" "$raw"; return $rc
+}
+
+dir_base() {   # folder name for project name $1 (id $2)
+  local base=${1//[\/:]/-}
+  while [[ $base == .* ]]; do base=${base#.}; done
+  print -r -- "${base:-$2}"
+}
+
+unique_dir() {
+  local base=$(dir_base "$1" "$2")
+  local d="$OVERLEAF_DIR/$base"
+  [[ -e $d ]] && d="$OVERLEAF_DIR/$base (${2[1,6]})"
+  print -r -- "$d"
+}
+
+# ---- commands --------------------------------------------------------------------------
+cmd_discover() {
+  load_config
+  acquire_lock 120 || { log "discover: busy"; return 0; }
+  trap release_lock EXIT
+  touch "$STATE/last_discover"
+  mkdir -p "$OVERLEAF_DIR"
+  local problem="$STATE/discovery_problem" rc
+  fetch_projects; rc=$?
+  case $rc in
+    0) rm -f "$problem" ;;
+    2) print "no Overleaf session cookie is configured" > "$problem"; print "Discovery skipped: no session cookie."; return 0 ;;
+    3) [[ -f $problem ]] || notify "Overleaf login expired — new projects can't be discovered. Ask Claude to refresh it."
+       print "the Overleaf session cookie has expired or was rejected" > "$problem"; print "Discovery failed: cookie expired."; return 0 ;;
+    4) log "discover: offline"; print "Discovery skipped: offline."; return 0 ;;
+    *) print "Overleaf's project-list format was not recognised (see $LOG)" > "$problem"; print "Discovery failed: unrecognised response."; return 0 ;;
+  esac
+
+  # ignored.tsv (shared): id <TAB> name <TAB> epoch when you deleted it.
+  # It is cloned again only if Overleaf shows an edit made after that moment.
+  # keep.tsv (shared): projects you restored on purpose; never removed for age.
+  # The background agent can't read iCloud Drive, so it uses the copies the last run left in
+  # $STATE (read-only), and leaves "deleted by you" bookkeeping to runs started by Claude.
+  local ign kf shared=1
+  ign=$(ignored_path); kf=$(keep_path)
+  if [[ $ign == "$ICLOUD_DIR"/* ]] && ! ls "$ICLOUD_DIR" >/dev/null 2>&1; then
+    shared=0; ign="$STATE/ignored.mirror.tsv"; kf="$STATE/keep.mirror.tsv"
+  fi
+  local can_age=1 lists_ok=1; [[ -f $kf ]] || { (( shared )) || can_age=0; }
+  local ign_r="$STATE/.ignored.read" kf_r="$STATE/.keep.read" mi="$STATE/ignored.mirror.tsv" mk="$STATE/keep.mirror.tsv"
+  if (( shared )) && [[ $ign == "$ICLOUD_DIR"/* ]]; then
+    # A shared list that can't be read, or that is suddenly empty while this Mac's copy isn't,
+    # must not be taken as "nothing ignored/kept": that re-clones deleted projects, removes kept
+    # ones, and the rewrite below would wipe the lists for every Mac. Use this Mac's copies instead.
+    local bad=""
+    read_shared "$ign" "$ign_r" || bad="can't read ignored.tsv"
+    [[ -z $bad ]] && { read_shared "$kf" "$kf_r" || bad="can't read keep.tsv"; }
+    [[ -z $bad ]] && [[ ! -s $ign_r ]] && has_entries "$mi" && bad="ignored.tsv is empty but this Mac's copy isn't"
+    [[ -z $bad ]] && [[ ! -s $kf_r ]] && has_entries "$mk" && bad="keep.tsv is empty but this Mac's copy isn't"
+    if [[ -n $bad ]]; then
+      rm -f "$ign_r" "$kf_r"; shared=0; ign_r=$mi; kf_r=$mk
+      if has_entries "$mi"; then
+        log "discover: $bad; using this Mac's copies and not changing the shared lists"
+      else
+        lists_ok=0; can_age=0
+        log "discover: $bad and this Mac has no copy; skipping cloning and age clean-up this time"
+      fi
+    fi
+  else
+    touch "$ign" "$kf"; ign_r=$ign; kf_r=$kf
+  fi
+  local -A here known ign_at ign_name pname upd keep
+  local id d name t rewrite=0 n_new=0 n_back=0 n_old=0 n_nodate=0 n_aged=0 n_held=0
+  local cutoff=$(( $(now) - MAX_AGE_DAYS * 86400 ))
+  for d in "$OVERLEAF_DIR"/*(N/); do id=$(is_overleaf_repo "$d") && here[$id]=$d; done
+  [[ -f $KNOWN ]] && while IFS=$TAB read -r id d; do [[ -n $id ]] && known[$id]=$d; done < "$KNOWN"
+  [[ -f $ign_r ]] && while IFS=$TAB read -r id name t; do
+    [[ -z $id || $id == \#* ]] && continue
+    [[ $t == <-> ]] || { t=$(now); rewrite=1; }          # entries from older versions: count from now
+    ign_at[$id]=$t; ign_name[$id]=$name
+  done < "$ign_r"
+  while IFS=$TAB read -r id name t; do
+    [[ -n $id ]] || continue
+    pname[$id]=$name; [[ $t == <-> ]] && upd[$id]=$t || upd[$id]=0
+  done < "$STATE/projects.tsv"
+  [[ -f $kf_r ]] && while IFS=$TAB read -r id name; do
+    [[ -z $id || $id == \#* ]] || keep[$id]=$name
+  done < "$kf_r"
+
+  # A project this Mac cloned before whose folder is now gone was deleted by you.
+  for id in ${(k)here}; do   # …and one that's here again isn't ignored any more
+    [[ -n ${ign_at[$id]} ]] && { unset "ign_at[$id]" "ign_name[$id]"; rewrite=1; }
+  done
+  (( shared )) && for id in ${(k)known}; do
+    if [[ -z ${here[$id]} ]]; then
+      unset "keep[$id]"
+      if [[ -z ${ign_at[$id]} ]]; then
+        ign_at[$id]=$(now); ign_name[$id]=${known[$id]:t}; rewrite=1
+        log "“${known[$id]:t}” was deleted locally; ignoring it until it changes on Overleaf"
+      fi
+      unset "known[$id]"
+    fi
+  done
+  for id in ${(k)here}; do known[$id]=${here[$id]}; done   # adopt clones made by hand
+
+  # A project renamed on Overleaf gets its folder renamed to match. The old name is left as a
+  # symlink so Claude sessions, terminals and editors still using the old path keep working
+  # (symlinks aren't projects: the */ globs here skip them; they go when their folder does, below).
+  local base want n_ren=0
+  for id in ${(k)here}; do
+    [[ -n ${pname[$id]} ]] || continue
+    d=${here[$id]}; base=$(dir_base "${pname[$id]}" "$id")
+    [[ ${d:t} == "$base" || ${d:t} == "$base (${id[1,6]})" ]] && continue
+    want="$OVERLEAF_DIR/$base"
+    [[ -L $want && $(readlink "$want") != */* ]] && rm -f "$want"   # left by an earlier rename
+    [[ -e $want || -L $want ]] && want="$OVERLEAF_DIR/$base (${id[1,6]})"
+    [[ -e $want || -L $want ]] && { log "rename: “${d:t}” → “$base” blocked, name in use"; continue; }
+    if mv "$d" "$want" 2>>"$LOG"; then
+      ln -s "${want:t}" "$d" 2>>"$LOG"
+      here[$id]=$want; known[$id]=$want; n_ren=$(( n_ren + 1 ))
+      log "renamed “${d:t}” → “${want:t}” to match Overleaf"
+      notify "Renamed “${d:t}” to “${want:t}” to match Overleaf"
+    fi
+  done
+
+  local back
+  for id in ${(k)pname}; do
+    [[ -n ${here[$id]} ]] && continue
+    (( lists_ok )) || [[ -n $FORCE_ID && $id == "$FORCE_ID" ]] || continue   # don't know what's ignored
+    name=${pname[$id]}; t=${upd[$id]}; back=0
+    if [[ -n $FORCE_ID && $id == "$FORCE_ID" ]]; then
+      :                                                   # explicit restore: clone regardless of age
+    elif (( ! shared )) && [[ -n ${known[$id]} ]]; then
+      continue                                            # deleted here, not yet in the shared list
+    elif (( t == 0 )); then
+      n_nodate=$(( n_nodate + 1 )); continue              # no date → never auto-clone blindly
+    elif (( t < cutoff )); then
+      n_old=$(( n_old + 1 )); continue                    # untouched for MAX_AGE_DAYS
+    elif [[ -n ${ign_at[$id]} ]]; then
+      (( t > ${ign_at[$id]} )) || continue                # deleted, and not edited since
+      back=1
+    fi
+    d=$(unique_dir "$name" "$id")
+    if git clone -q "https://$GIT_HOST/$id" "$d" 2>>"$LOG"; then
+      write_excludes "$d"; known[$id]=$d
+      if [[ -n ${ign_at[$id]} ]]; then unset "ign_at[$id]" "ign_name[$id]"; rewrite=1; fi
+      if (( back )); then
+        n_back=$(( n_back + 1 )); log "re-cloned “$name”: edited on Overleaf after you deleted it"
+        notify "“$name” was edited on Overleaf since you deleted it, so it's back in ${OVERLEAF_DIR:t}"
+      else
+        n_new=$(( n_new + 1 )); log "cloned “$name” -> $d"; notify "Overleaf project cloned: “$name”"
+      fi
+    else
+      rm -rf "$d"; log "clone of “$name” ($id) failed"
+    fi
+  done
+
+  # Keep OVERLEAF_DIR to projects edited within MAX_AGE_DAYS. A copy that aged out is removed
+  # (not ignored, so it comes back if edited again) — but only once all its work is on Overleaf.
+  (( can_age )) && for id in ${(k)here}; do
+    t=${upd[$id]}; d=${here[$id]}
+    [[ -n ${pname[$id]} && -z ${keep[$id]} ]] || continue   # not in the list (archived…) or kept
+    (( t > 0 && t < cutoff )) || continue
+    if has_local_work "$d" "$id"; then
+      n_held=$(( n_held + 1 )); continue
+    fi
+    retire_dir "$d" || continue
+    unset "known[$id]"; rm -f "$STATE/active/$id"; n_aged=$(( n_aged + 1 ))
+    log "removed “${d:t}” locally: not edited on Overleaf in $MAX_AGE_DAYS days"
+  done
+  for d in "$OVERLEAF_DIR"/*(N-@); do rm -f "$d"; done   # old-name links whose folder is gone (deleted or aged out)
+  (( n_aged )) && notify "Removed $n_aged project(s) not edited in $MAX_AGE_DAYS days from ${OVERLEAF_DIR:t} (they're still on Overleaf)"
+  [[ -d "$HOME_DIR/retired" ]] && find "$HOME_DIR/retired" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} + 2>/dev/null
+
+  if (( shared )); then   # new lists are built here, then copied over the shared ones (and mirrors)
+    local m_ign="" m_kf="" nk="$STATE/.keep.new" ni="$STATE/.ignored.new"
+    [[ $ign == "$ICLOUD_DIR"/* ]] && { m_ign=$mi; m_kf=$mk; }   # copies for the background agent
+    { print -r -- "$KEEP_HEADER"
+      for id in ${(ko)keep}; do print -r -- "$id$TAB${keep[$id]}"; done; } > "$nk"
+    put_shared "$nk" "$kf" "$m_kf"
+    if (( rewrite )); then
+      { print -r -- "$IGN_HEADER"
+        for id in ${(ko)ign_at}; do print -r -- "$id$TAB${ign_name[$id]}$TAB${ign_at[$id]}"; done; } > "$ni"
+      put_shared "$ni" "$ign" "$m_ign"
+    elif [[ -n $m_ign && -s $ign_r ]] && ! cmp -s "$ign_r" "$m_ign"; then
+      cp "$ign_r" "$m_ign"                                   # what was read (never an empty file)
+    fi
+    rm -f "$nk" "$ni"
+  fi
+  rm -f "$STATE/.ignored.read" "$STATE/.keep.read"
+  : > "$KNOWN.tmp"
+  for id in ${(k)known}; do print -r -- "$id$TAB${known[$id]}" >> "$KNOWN.tmp"; done
+  mv "$KNOWN.tmp" "$KNOWN"
+
+  if (( ${#pname} && n_nodate == ${#pname} )); then
+    print "Overleaf's project list had no modification dates, so nothing new was cloned" > "$problem"
+  fi
+  print "Discovery done: $n_new cloned, $n_back re-cloned after new edits, ${#known} present locally,"
+  print "  $n_old skipped (not modified in $MAX_AGE_DAYS days), ${#ign_at} ignored (deleted locally)."
+  (( n_ren )) && print "  $n_ren renamed to match their new Overleaf names (old names left as links)."
+  (( n_aged )) && print "  $n_aged removed locally (not edited in $MAX_AGE_DAYS days; moved to the Trash)."
+  (( n_held )) && print "  $n_held older than $MAX_AGE_DAYS days kept for now: they have unsynced or recent local work."
+  (( n_nodate )) && print "  $n_nodate skipped because Overleaf gave no modification date."
+  return 0
+}
+
+cmd_recent() {   # projects modified on Overleaf in the last N days (from the latest discovery)
+  load_config
+  local days=${1:-$MAX_AGE_DAYS} f="$STATE/projects.tsv" id d name t
+  [[ -f $f ]] || { print "No project list yet; run: overleaf-sync discover"; return 1; }
+  local cutoff=$(( $(now) - days * 86400 ))
+  local -A here
+  for d in "$OVERLEAF_DIR"/*(N/); do id=$(is_overleaf_repo "$d") && here[$id]=1; done
+  print "Modified on Overleaf in the last $days days (as of $(date -r "$(mtime "$f")" '+%F %H:%M')):"
+  sort -t "$TAB" -k3,3nr "$f" | while IFS=$TAB read -r id name t; do
+    [[ $t == <-> ]] && (( t >= cutoff )) || continue
+    print -r -- "  $(date -r "$t" '+%F %H:%M')  $([[ -n ${here[$id]} ]] && print -n '[local]  ' || print -n '[not cloned]')  $name"
+  done
+}
+
+cmd_sync() {
+  load_config
+  acquire_lock 300 || { log "sync: busy"; return 0; }   # runs in the background (nohup), so it can wait out a slow pass
+  trap release_lock EXIT
+  if [[ $1 == --no-discover ]]; then   # the stop hook: push edits only
+    sync_all now
+  elif [[ -n $1 ]]; then
+    local root; root=$(repo_root "$1") || { print -u2 "Not a git repository: $1"; return 1; }
+    ( sync_repo "$root" now )
+  else   # "sync overleaf": every project, then look for new ones (user, 2026-12-08)
+    sync_all now
+    release_lock
+    cmd_discover
+  fi
+}
+
+cmd_tick() {   # launchd, every SYNC_INTERVAL seconds
+  load_config; rotate_log
+  acquire_lock 5 || return 0
+  trap release_lock EXIT
+  sync_all tick
+  release_lock
+  # discovery (new projects in, aged-out projects out) also runs when Claude isn't being used
+  if (( $(now) - $(mtime "$STATE/last_discover") >= AUTO_DISCOVER_MINUTES * 60 )); then
+    cmd_discover >/dev/null
+  fi
+  return 0
+}
+
+refresh_from_icloud() {   # keep this Mac's copy of the script/config/secrets current
+  [[ -d "$ICLOUD_DIR" ]] || return 0
+  if [[ -f "$ICLOUD_DIR/overleaf-sync" ]] && ! cmp -s "$ICLOUD_DIR/overleaf-sync" "$BIN"; then
+    cp "$ICLOUD_DIR/overleaf-sync" "$BIN.new" && chmod 755 "$BIN.new" && mv "$BIN.new" "$BIN" && log "script updated from iCloud"
+  fi
+  local f
+  for f in config.env secrets.env; do
+    if [[ -f "$ICLOUD_DIR/$f" && "$ICLOUD_DIR/$f" -nt "$HOME_DIR/$f" ]]; then
+      cp -p "$ICLOUD_DIR/$f" "$HOME_DIR/$f"; chmod 600 "$HOME_DIR/$f"
+    fi
+  done
+}
+
+context_notes() {   # stdout of SessionStart/UserPromptSubmit hooks is shown to Claude
+  local ev=$1 id=$2 f
+  local -a dirs=()
+  if [[ $ev == start && -n $id ]]; then
+    print "[overleaf-sync] This folder is an Overleaf project that syncs automatically: it is pulled before each prompt, and edits are committed and pushed to Overleaf after each turn and every ~${SYNC_INTERVAL}s. Don't commit/pull/push yourself unless resolving a sync conflict. LaTeX build outputs, .claude/ and CLAUDE.md are kept local via .git/info/exclude."
+  fi
+  for f in "$STATE"/conflicts/*(N); do dirs+=("$(<$f)"); done
+  if (( ${#dirs} )) && [[ $ev == start || -f "$STATE/conflicts/$id" ]]; then
+    print "[overleaf-sync] Syncing is paused by a conflict in: ${(j:, :)dirs}. Tell the user and offer to resolve it: in that folder run 'git pull --rebase', resolve the conflicted files, 'git add' them, 'git rebase --continue', then run '$BIN sync <folder>'."
+  fi
+  local rec; local -a lines
+  for rec in "$STATE"/autoresolved/*(N.); do
+    lines=("${(@f)$(<$rec)}")
+    [[ $ev == start || ${rec:t} == $id ]] || continue
+    print "[overleaf-sync] A sync clash in ${lines[1]} was resolved automatically: wherever the same lines were edited both on Overleaf and here, Overleaf's version was kept, and every other change from both sides was kept. The local version of each clashing file is saved as <file>.local (Overleaf's as <file>.overleaf) in ${lines[2]}; files: ${(j:, :)lines[3,-1]}. Without asking, compare each .local with the current file, put back any local edit that was lost (keeping the co-author's text too), tell the user what you restored, then delete $rec."
+  done
+  if [[ $ev == start && -z $OVERLEAF_GIT_TOKEN ]]; then
+    print "[overleaf-sync] No Overleaf Git token is set, so nothing can sync. Offer to fix it: the user creates a token at overleaf.com → Account Settings → Git integration, copies it, and you run '$BIN set-token --clipboard'."
+  fi
+  if [[ $ev == start && -f "$STATE/discovery_problem" ]]; then
+    print "[overleaf-sync] New-project discovery isn't working: $(<$STATE/discovery_problem). Existing projects still sync. Offer to fix it: the user logs in at overleaf.com, copies the value of the 'overleaf_session2' cookie (browser DevTools → Application/Storage → Cookies → www.overleaf.com), and you run '$BIN set-cookie --clipboard'."
+  fi
+}
+
+ensure_setup() {   # cheap checks on every hook; repairs anything missing
+  local want; want=$(plist_content)
+  if [[ ! -f $PLIST || "$(<$PLIST)" != "$want" ]]; then
+    mkdir -p "${PLIST:h}"; print -r -- "$want" > "$PLIST"
+    launchctl bootout "gui/$UID/$LABEL" 2>/dev/null
+    launchctl bootstrap "gui/$UID" "$PLIST" 2>/dev/null
+  elif ! launchctl print "gui/$UID/$LABEL" >/dev/null 2>&1; then
+    launchctl bootstrap "gui/$UID" "$PLIST" 2>/dev/null
+  fi
+  ugit config --global --get-all "credential.https://$GIT_HOST.helper" 2>/dev/null | grep -q overleaf-sync || install_git_helper
+  write_git_config
+  if [[ "$(cat "$STATE/version" 2>/dev/null)" != "$SCRIPT_VERSION" ]]; then
+    claude_hooks add >/dev/null 2>&1 && print $SCRIPT_VERSION > "$STATE/version"
+  fi
+}
+
+cmd_hook() {   # Claude Code hook entry point; must return quickly
+  local ev=$1
+  [[ -t 0 ]] || cat >/dev/null
+  ensure_dirs; refresh_from_icloud; load_config; ensure_setup
+  local cwd=${CLAUDE_PROJECT_DIR:-$PWD} root="" id=""
+  if root=$(repo_root "$cwd") && id=$(is_overleaf_repo "$root"); then
+    touch "$STATE/active/$id"
+  else root=""; id=""; fi
+
+  case $ev in
+    start|prompt)
+      local gap=60; [[ $ev == prompt ]] && gap=$(( DISCOVER_MINUTES * 60 ))
+      if (( $(now) - $(mtime "$STATE/last_discover") >= gap )); then
+        touch "$STATE/last_discover"; spawn discover
+      fi
+      if [[ -n $root ]]; then
+        if [[ $ev == prompt ]]; then   # pull before Claude reads files (bounded wait)
+          nohup "$BIN" sync "$root" </dev/null >/dev/null 2>&1 &
+          local pid=$! i
+          for (( i = 0; i < PROMPT_WAIT_SECONDS * 4; i++ )); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
+          disown $pid 2>/dev/null
+        else
+          spawn sync "$root"
+        fi
+      fi
+      context_notes "$ev" "$id" ;;
+    stop)   # push Claude's edits right away
+      [[ -n $id || $cwd == "$OVERLEAF_DIR"* ]] && spawn sync --no-discover ;;
+  esac
+  return 0
+}
+
+cmd_credential() {   # git credential helper for git.overleaf.com only
+  [[ -t 0 ]] || cat >/dev/null
+  [[ $1 == get ]] || return 0
+  load_config
+  [[ -n $OVERLEAF_GIT_TOKEN ]] || return 0
+  print "username=git"; print "password=$OVERLEAF_GIT_TOKEN"
+}
+
+install_git_helper() {   # in your real ~/.gitconfig, so manual git in these folders works too
+  local key="credential.https://$GIT_HOST.helper"
+  ugit config --global --unset-all "$key" 2>/dev/null
+  ugit config --global --add "$key" ""                          # reset inherited helpers (e.g. osxkeychain)
+  ugit config --global --add "$key" "!\"$BIN\" credential"
+  ugit config --global "credential.https://$GIT_HOST.username" git
+}
+
+write_git_config() {   # the config our own git commands use (see GIT_CONFIG_GLOBAL)
+  local name email want
+  name=$(ugit config --global user.name 2>/dev/null); email=$(ugit config --global user.email 2>/dev/null)
+  if [[ -z $name || -z $email ]]; then   # ~/.gitconfig unreadable here: keep what we saved before
+    name=$(git config --global user.name 2>/dev/null); email=$(git config --global user.email 2>/dev/null)
+  fi
+  want=$(
+    [[ -n $name && -n $email ]] && printf '[user]\n\tname = %s\n\temail = %s\n' "$name" "$email"
+    printf '[core]\n\tprecomposeunicode = true\n'
+    printf '[credential "https://%s"]\n\thelper =\n\thelper = "!\\"%s\\" credential"\n\tusername = git\n' "$GIT_HOST" "$BIN"
+  )
+  [[ -f $GIT_CONFIG_GLOBAL && "$(<$GIT_CONFIG_GLOBAL)" == "$want" ]] || print -r -- "$want" > "$GIT_CONFIG_GLOBAL"
+}
+
+plist_content() {
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/zsh</string><string>$BIN</string><string>tick</string></array>
+  <key>StartInterval</key><integer>$SYNC_INTERVAL</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>$HOME_DIR/agent.log</string>
+  <key>StandardErrorPath</key><string>$HOME_DIR/agent.log</string>
+</dict>
+</plist>
+EOF
+}
+
+claude_hooks() {   # add|remove our hooks in ~/.claude/settings.json (shared by all Claude Code surfaces)
+  local settings="$HOME/.claude/settings.json"
+  mkdir -p "${settings:h}"
+  [[ -f $settings && ! -f "$settings.pre-overleaf-sync" ]] && cp -p "$settings" "$settings.pre-overleaf-sync"
+  jxa "$settings" "$BIN" "$1" <<'JS'
+ObjC.import('Foundation');
+function run(argv) {
+  const [path, bin, mode] = argv;
+  let cfg = {};
+  const s = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+  if (s && !s.isNil()) { const t = s.js.trim(); if (t) cfg = JSON.parse(t); }
+  cfg.hooks = cfg.hooks || {};
+  const events = { SessionStart: 'start', UserPromptSubmit: 'prompt', Stop: 'stop' };
+  for (const ev of Object.keys(events)) {
+    let groups = (cfg.hooks[ev] || [])
+      .map(g => Object.assign({}, g, { hooks: (g.hooks || []).filter(h => !String(h.command || '').includes('overleaf-sync')) }))
+      .filter(g => g.hooks.length);
+    if (mode === 'add') groups.push({ hooks: [{ type: 'command', command: `"${bin}" hook ${events[ev]}`, timeout: 30 }] });
+    if (groups.length) cfg.hooks[ev] = groups; else delete cfg.hooks[ev];
+  }
+  if (!Object.keys(cfg.hooks).length) delete cfg.hooks;
+  $(JSON.stringify(cfg, null, 2) + '\n').writeToFileAtomicallyEncodingError(path, true, $.NSUTF8StringEncoding, null);
+  return 'ok';
+}
+JS
+}
+
+write_config_template() {
+  cat > "$1" <<'EOF'
+# overleaf-sync settings — shared by all your Macs through iCloud Drive.
+OVERLEAF_DIR="$HOME/Overleaf"  # where projects are cloned (avoid ~/Documents and ~/Desktop: macOS blocks background access there)
+SYNC_INTERVAL=120              # seconds between background sync passes
+ACTIVE_HOURS=8                 # keep pulling a project for this long after you last touched it
+QUIET_SECONDS=20               # background commits wait until files have been untouched this long
+DISCOVER_MINUTES=15            # minimum gap between project discoveries while Claude is in use
+PROMPT_WAIT_SECONDS=8          # max time a prompt waits for the current project to pull
+MAX_AGE_DAYS=90                # keep only projects edited on Overleaf within this many days (older ones are removed locally)
+AUTO_DISCOVER_MINUTES=60       # background check for new/aged-out projects, even when Claude isn't in use
+EOF
+}
+
+write_setup_files() {   # double-clickable installer + instructions for your other Macs, in iCloud Drive
+  local cmd="$ICLOUD_DIR/Set Up Overleaf Sync on This Mac.command"
+  cat > "$cmd.tmp" <<'EOF'
+#!/bin/zsh
+# Double-click to set up (or repair) overleaf-sync on this Mac. Safe to run again.
+dir=${0:A:h}
+brctl download "$dir" >/dev/null 2>&1          # iCloud may not have downloaded the files yet
+for i in {1..60}; do [[ -s "$dir/overleaf-sync" ]] && break; sleep 1; done
+[[ -s "$dir/overleaf-sync" ]] || { print "overleaf-sync hasn't downloaded from iCloud yet. Wait a minute and try again."; exit 1; }
+cd ~ && /bin/zsh "$dir/overleaf-sync" install
+print "\nYou can close this window."
+EOF
+  chmod 755 "$cmd.tmp"; mv "$cmd.tmp" "$cmd"
+  cat > "$ICLOUD_DIR/README - New Mac.txt" <<'EOF'
+Setting up Overleaf sync on a new Mac
+=====================================
+
+1. Sign in to iCloud with iCloud Drive turned on, and install Claude Code.
+2. In Finder, open iCloud Drive > OverleafSync and double-click
+   "Set Up Overleaf Sync on This Mac.command".
+   (If macOS refuses to open it: right-click it > Open. Or paste this into Terminal:
+    zsh ~/Library/Mobile\ Documents/com~apple~CloudDocs/OverleafSync/overleaf-sync install )
+3. That's it. Your Git token and Overleaf login come from iCloud, and your
+   projects are downloaded into ~/Overleaf.
+
+If git isn't installed yet, an Apple installer window opens instead. Finish it, then
+double-click the setup file again.
+If your Overleaf login has expired, Claude will tell you the next time you start it
+and walk you through refreshing it.
+EOF
+}
+
+cmd_install() {
+  if ! xcode-select -p >/dev/null 2>&1; then
+    xcode-select --install >/dev/null 2>&1
+    print "git comes from Apple's Command Line Tools, which aren't installed yet. An installer window has opened; finish it, then run install again."
+    return 1
+  fi
+  ensure_dirs
+  if [[ -d "$ICLOUD_ROOT" ]]; then
+    mkdir -p "$ICLOUD_DIR"
+    [[ "$SELF" != "$ICLOUD_DIR/overleaf-sync" ]] && cp "$SELF" "$ICLOUD_DIR/overleaf-sync"
+    [[ -f "$ICLOUD_DIR/config.env" ]] || write_config_template "$ICLOUD_DIR/config.env"
+    write_setup_files
+    local f; for f in config.env secrets.env; do [[ -f "$ICLOUD_DIR/$f" ]] && cp -p "$ICLOUD_DIR/$f" "$HOME_DIR/$f"; done
+  else
+    print "Note: iCloud Drive isn't available, so settings stay on this Mac only."
+    [[ -f "$HOME_DIR/config.env" ]] || write_config_template "$HOME_DIR/config.env"
+  fi
+  [[ "$SELF" != "$BIN" ]] && cp "$SELF" "$BIN"
+  chmod 755 "$BIN"; xattr -c "$BIN" 2>/dev/null
+  [[ -f "$HOME_DIR/secrets.env" ]] && chmod 600 "$HOME_DIR/secrets.env"
+  load_config
+  mkdir -p "$OVERLEAF_DIR"
+  install_git_helper
+  if claude_hooks add >/dev/null; then print $SCRIPT_VERSION > "$STATE/version"
+  else print -u2 "Could not update ~/.claude/settings.json (is it valid JSON?)."; fi
+  ensure_setup
+  print "overleaf-sync installed on this Mac."
+  print "  Projects folder:  $OVERLEAF_DIR"
+  print "  Hooks:            ~/.claude/settings.json (SessionStart, UserPromptSubmit, Stop)"
+  print "  Background agent: $PLIST (every ${SYNC_INTERVAL}s)"
+  [[ -z $OVERLEAF_GIT_TOKEN ]] && print "NEXT: create a Git token at overleaf.com → Account Settings → Git integration, copy it, then run:  $BIN set-token --clipboard"
+  [[ -z $OVERLEAF_SESSION ]]   && print "NEXT: copy your 'overleaf_session2' cookie value from overleaf.com, then run:  $BIN set-cookie --clipboard"
+  [[ -n $OVERLEAF_GIT_TOKEN && -n $OVERLEAF_SESSION ]] && cmd_discover
+  return 0
+}
+
+cmd_set() {   # token|cookie, value or --clipboard
+  load_config
+  local v=$2
+  [[ -z $v || $v == --clipboard ]] && v=$(pbpaste)
+  v=${v//[[:space:]]/}
+  if [[ $v == *overleaf_session2=* ]]; then v=${v#*overleaf_session2=}; v=${v%%;*}; fi
+  [[ -n $v ]] || { print -u2 "Nothing to save (is the clipboard empty?)."; return 1; }
+  if [[ $1 == token ]]; then
+    [[ $v == olp_* ]] || print -u2 "Warning: Overleaf Git tokens normally start with 'olp_'."
+    OVERLEAF_GIT_TOKEN=$v
+  else
+    OVERLEAF_SESSION=$v; rm -f "$STATE/discovery_problem"
+  fi
+  save_secrets
+  [[ $2 == --clipboard || -z $2 ]] && print -n "" | pbcopy
+  print "Saved the $1 on this Mac$([[ -d $ICLOUD_DIR ]] && print -n ' and in iCloud Drive')."
+  [[ -n $OVERLEAF_GIT_TOKEN && -n $OVERLEAF_SESSION ]] && cmd_discover
+  return 0
+}
+
+cmd_restore() {   # clone a project you deleted (or an old one) regardless of the rules
+  load_config
+  local ign r="$STATE/.ignored.read"; ign=$(ignored_path)
+  read_shared "$ign" "$r" || { print -u2 "Can't read $ign right now (iCloud Drive?); try again in a minute."; return 1; }
+  if [[ -z $1 ]]; then
+    print "Ignored because you deleted them (name, deleted on):"
+    local id name t
+    while IFS=$TAB read -r id name t; do
+      [[ -n $id && $id != \#* ]] && print -r -- "  $name  ($([[ $t == <-> ]] && date -r "$t" '+%F' || print '?'))"
+    done < "$r"
+    rm -f "$r"
+    print "Projects older than $MAX_AGE_DAYS days can be restored by name too."
+    return 0
+  fi
+  local id
+  id=$(awk -F'\t' -v k="$1" '$1 == k || $2 == k { print $1; exit }' "$r" "$STATE/projects.tsv" 2>/dev/null)
+  [[ -n $id ]] || { rm -f "$r"; print -u2 "No project named or with id '$1' (run 'discover' first if it's new)."; return 1; }
+  if grep -q "^$id$TAB" "$r"; then
+    awk -F'\t' -v k="$id" '$1 != k' "$r" > "$r.new" && put_shared "$r.new" "$ign"; rm -f "$r.new"
+  fi
+  rm -f "$r"
+  local kf; kf=$(keep_path)   # restored on purpose: exempt from the MAX_AGE_DAYS clean-up
+  grep -q "^$id$TAB" "$kf" 2>/dev/null || print -r -- "$id$TAB$1" >> "$kf"
+  FORCE_ID=$id
+  cmd_discover
+}
+
+cmd_status() {
+  load_config
+  local d id st f
+  print "Projects folder:  $OVERLEAF_DIR"
+  print "Git token:        $([[ -n $OVERLEAF_GIT_TOKEN ]] && print set || print MISSING)"
+  print "Session cookie:   $([[ -n $OVERLEAF_SESSION ]] && print set || print MISSING)"
+  print "Background agent: $(launchctl print "gui/$UID/$LABEL" >/dev/null 2>&1 && print running || print 'NOT loaded')"
+  print "Last discovery:   $([[ -f $STATE/last_discover ]] && date -r "$(mtime "$STATE/last_discover")" '+%F %T' || print never)"
+  [[ -f $STATE/discovery_problem ]] && print "Discovery problem: $(<$STATE/discovery_problem)"
+  print "Projects:"
+  for d in "$OVERLEAF_DIR"/*(N/); do
+    id=$(is_overleaf_repo "$d") || continue
+    st="in sync"
+    [[ -f $STATE/conflicts/$id ]] && st="CONFLICT"
+    [[ $st != CONFLICT && -n $(git -C "$d" status --porcelain 2>/dev/null) ]] && st="local changes pending"
+    [[ -f $STATE/active/$id ]] && (( $(now) - $(mtime "$STATE/active/$id") < ACTIVE_HOURS * 3600 )) && st="$st, active"
+    print "  ${d:t}  [$st]"
+  done
+  f=$(ignored_path); has_entries "$f" && print "Ignored (deleted locally): $(grep -v -e '^#' -e '^[[:space:]]*$' "$f" | wc -l | tr -d ' ') — run 'restore' to list"
+  print "Log: $LOG"
+}
+
+cmd_uninstall() {
+  load_config
+  launchctl bootout "gui/$UID/$LABEL" 2>/dev/null; rm -f "$PLIST"
+  claude_hooks remove >/dev/null
+  ugit config --global --unset-all "credential.https://$GIT_HOST.helper" 2>/dev/null
+  ugit config --global --unset "credential.https://$GIT_HOST.username" 2>/dev/null
+  rm -f "$GIT_CONFIG_GLOBAL"
+  print "Removed hooks, background agent and git helper from this Mac."
+  print "Left untouched: your projects in $OVERLEAF_DIR, $HOME_DIR, and iCloud Drive/OverleafSync."
+}
+
+case ${1:-help} in
+  hook)       cmd_hook "$2" ;;
+  tick)       cmd_tick ;;
+  sync)       cmd_sync "$2" ;;
+  discover)   cmd_discover ;;
+  install)    cmd_install ;;
+  uninstall)  cmd_uninstall ;;
+  status)     cmd_status ;;
+  restore)    cmd_restore "$2" ;;
+  recent)     cmd_recent "$2" ;;
+  set-token)  cmd_set token "$2" ;;
+  set-cookie) cmd_set cookie "$2" ;;
+  credential) cmd_credential "$2" ;;
+  *) print "usage: overleaf-sync install|status|discover|sync [folder]|restore [name|id]|recent [days]|set-token|set-cookie|uninstall" ;;
+esac
