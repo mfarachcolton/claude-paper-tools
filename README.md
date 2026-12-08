@@ -1,9 +1,9 @@
 # Claude Code tools for writing papers
 
-Tools for writing LaTeX papers on Overleaf with [Claude Code](https://claude.com/claude-code):
+Tools for writing LaTeX papers with [Claude Code](https://claude.com/claude-code). They are designed to minimize
+the amount of direct typing and to drive all writing through Claude: you read the PDF, point at what you want
+changed, and tell Claude what to do. You edit your Overleaf projects locally and they stay synchronized with Overleaf.
 
-- **Overleaf sync.** Your Overleaf projects are kept as git clones in `~/Overleaf` and synced both ways, so Claude
-  edits the paper and co-authors see the change on Overleaf seconds later.
 - **Skim.** Select text in the PDF in [Skim](https://skim-app.sourceforge.io) and say "fix this sentence": Claude
   finds the .tex file and line through SyncTeX.
 - **?** Select text and type just `?` to get it explained, or rewritten if it reads badly.
@@ -11,6 +11,8 @@ Tools for writing LaTeX papers on Overleaf with [Claude Code](https://claude.com
   blue, each numbered. Accept or reject them in the chat with `a 32`, `r 47`, `a 3-7`, `accept all except 4`.
 - **dblp.** `/dblp` replaces a paper's citations with cleaned-up dblp BibTeX (dblp blocks scripts, so lookups go
   through your browser).
+- **Overleaf sync.** Your Overleaf projects live as git clones in `~/Overleaf` and stay synchronized with Overleaf
+  both ways, so you work locally and co-authors see the changes on Overleaf seconds later.
 
 ## Install
 
