@@ -28,6 +28,16 @@ can hold a whole paragraph). If it says no text is selected, say so: don't guess
 If `where` prints a NOTE that the .tex files changed since the PDF was built, the line numbers can be off: find the
 text by searching the named file around that line.
 
+## Navigating: "where is this defined?"
+
+When the user asks where something is (defined, used, proved, first mentioned, cited) about the selection or a
+named item ("Theorem 3"), run `skim.py where` if they selected something, then search the source: for notation,
+look for its macro or symbol in `\newcommand`/`\def` and in the sentence that introduces it ("let ... denote",
+"we write", "define"); for a result, its `\label` and every `\ref`/`\cref` to it. Then show the answer in the PDF
+with `skim.py line <file> <line>` (or `select "phrase"`), so Skim scrolls there and selects it, and say in one line
+what it is and where (section, page). For several hits ("where is this used?"), list them with page numbers and show
+the first; "next" shows the next one. Don't change any file.
+
 ## "?": explain or rewrite the selection
 
 A message that is just "?" (or "?" plus a few words, such as "? shorter" or "? is this right") is about the text
