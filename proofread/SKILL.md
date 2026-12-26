@@ -89,10 +89,10 @@ suggestions, made as notes (see step 3). The default is a full copy-edit at sent
    - Give a short table of the most significant suggestions, by edit number (#, file:line, before → after, why).
      `proofread.py list` prints every edit with its number.
    - List bib entries added and every `\PRnote` question for the author.
-   - Say that the markup will show on Overleaf after the sync, if it's an overleaf-sync project. Co-authors will see
-     it until the user accepts or rejects it.
+   - In an overleaf-sync project, say that the markup is on Overleaf now. Co-authors will see it until the user accepts
+     or rejects it.
 
-Don't commit or push yourself. In overleaf-sync folders, the sync does it.
+In an overleaf-sync folder, push right after editing: `~/.overleaf-sync/bin/overleaf-sync sync .`, then check that ~/.overleaf-sync/sync.log says "pushed to Overleaf" (if it's busy or stuck, commit and push with git yourself). Don't wait for the background sync.
 
 ## Pasted text (no .tex file)
 
@@ -124,7 +124,7 @@ folder: `~/.claude/skills/proofread/proofread.py <accept|reject> ...`.
 - Accepting a note or rejecting it both just remove the note.
 - The macro block is removed automatically when no markup is left.
 - After each command, report what changed in one line and how many edits are still pending. Recompile when the
-  user wants to see the PDF. In an overleaf-sync folder, the sync pushes the change.
+  user wants to see the PDF. In an overleaf-sync folder, push the change right away (as above).
 - Edit numbers never change after numbering. Resolving 3 leaves 4 as 4, so the numbers in the PDF the user is
   reading stay valid.
 - If a number isn't found, the edit has already been resolved. Say so.

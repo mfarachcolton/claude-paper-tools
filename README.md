@@ -11,6 +11,12 @@ changed, and tell Claude what to do. You edit your Overleaf projects locally and
   blue, each numbered. Accept or reject them in the chat with `a 32`, `r 47`, `a 3-7`, `accept all except 4`.
 - **dblp.** `/dblp` replaces a paper's citations with cleaned-up dblp BibTeX (dblp blocks scripts, so lookups go
   through your browser).
+- **Polish.** `/polish` takes a theory paper from draft to submission quality: it checks and shortens every proof,
+  removes extra notation, searches the literature, and proofreads. It reports every statement that changed.
+- **What to prove next.** `/updo` writes `research-plan.md`: for each paper, the theorems that would move it to a
+  stronger venue, how to attack them, and what to try first.
+- **Taking stock.** `/reeval` referees new results, puts the ones that survive into the papers, proposes merging or
+  splitting papers (it asks first), and reassesses venues in a publication plan.
 - **Overleaf sync.** Your Overleaf projects live as git clones in `~/Overleaf` and stay synchronized with Overleaf
   both ways, so you work locally and co-authors see the changes on Overleaf seconds later.
 
@@ -30,6 +36,13 @@ curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/ma
 [Git integration](https://www.overleaf.com/learn/how-to/Git_integration).
 
 To update later, tell Claude: *"Update the paper tools in ~/ClaudePaperTools."*
+
+## Workflow for a research project
+
+1. **Research:** work on a problem with Claude in the project's folder, keeping results in notes there.
+2. **Evaluate:** `/reeval` checks the results, writes them into papers, and makes a publication plan.
+3. **Upgrade:** `/updo` says what to try to prove next. Work on it (step 1), then `/reeval` again. Repeat.
+4. **Polish:** `/polish` when the results have settled, then read the proofs yourself.
 
 ## Notes
 

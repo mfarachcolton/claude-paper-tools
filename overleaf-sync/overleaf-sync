@@ -9,7 +9,7 @@
 #
 # Commands:  install | uninstall | status | discover | sync [folder] (no folder: all + discover) | restore [name|id] | recent [days]
 #            set-token [--clipboard|VALUE] | set-cookie [--clipboard|VALUE]
-# Internal:  hook start|prompt|stop | tick | credential get
+# Internal:  hook start|prompt|stop | tick | lock-watch PID | credential get
 
 emulate zsh
 setopt pipefail no_nomatch
@@ -60,7 +60,11 @@ DISCOVER_MINUTES=15
 PROMPT_WAIT_SECONDS=8
 MAX_AGE_DAYS=90
 AUTO_DISCOVER_MINUTES=60
+LOCK_MAX_MINUTES=30
+REPO_TIMEOUT_MINUTES=20
+PASS_MINUTES=5
 FORCE_ID=""
+REQUEST=""
 OVERLEAF_GIT_TOKEN=""
 OVERLEAF_SESSION=""
 
@@ -69,14 +73,22 @@ now()    { date +%s; }
 mtime()  { stat -f %m "$1" 2>/dev/null || print 0; }
 log()    { print -r -- "$(date '+%F %T') [$$] $*" >> "$LOG"; }
 notify() { osascript -e "display notification \"${1//\"/\\\"}\" with title \"Overleaf Sync\"" >/dev/null 2>&1; }
-ensure_dirs() { mkdir -p "$HOME_DIR/bin" "$STATE/active" "$STATE/conflicts" "$STATE/autoresolved"; }
+ensure_dirs() { mkdir -p "$HOME_DIR/bin" "$STATE/active" "$STATE/conflicts" "$STATE/autoresolved" "$STATE/requests"; }
 spawn()  { nohup "$BIN" "$@" </dev/null >/dev/null 2>&1 &! }
+zmodload zsh/zselect 2>/dev/null && HAVE_ZSELECT=1 || HAVE_ZSELECT=0
+nap()    { if (( HAVE_ZSELECT )); then zselect -t "$1"; else sleep 1; fi; return 0; }   # $1 hundredths of a second, no fork
 
 load_config() {
   ensure_dirs
   [[ -f "$HOME_DIR/config.env" ]]  && source "$HOME_DIR/config.env"
   [[ -f "$HOME_DIR/secrets.env" ]] && source "$HOME_DIR/secrets.env"
   OVERLEAF_DIR=${OVERLEAF_DIR/#\~/$HOME}
+  [[ $LOCK_MAX_MINUTES == <1-> ]] || LOCK_MAX_MINUTES=30
+  [[ $REPO_TIMEOUT_MINUTES == <1-> ]] || REPO_TIMEOUT_MINUTES=20
+  [[ $PASS_MINUTES == <1-> ]] || PASS_MINUTES=5
+  [[ $ACTIVE_HOURS == <1-> ]] || ACTIVE_HOURS=8
+  # a project's sync must be stopped by its own time limit before the whole pass looks hung
+  (( REPO_TIMEOUT_MINUTES < LOCK_MAX_MINUTES )) || REPO_TIMEOUT_MINUTES=$(( LOCK_MAX_MINUTES > 1 ? LOCK_MAX_MINUTES / 2 : 1 ))
 }
 
 ignored_path() {   # shared across Macs when iCloud Drive is available
@@ -148,14 +160,23 @@ jxa() {  # run JavaScript-for-Automation read from stdin (built into macOS; no p
 }
 
 # ---- locking (one worker at a time) ----------------------------------------------------
+# The holder touches $LOCKDIR/pid as it makes progress (lock_beat: at each project and each
+# clone). A holder that is alive but hasn't touched it for LOCK_MAX_MINUTES is taken to be
+# hung (on 2026-12-15 a zsh fork deadlocked under heavy load and held the lock for hours):
+# the next worker stops it and its overleaf-sync processes, and takes the lock.
 acquire_lock() {
   local max=${1:-0} waited=0 p stale
   while ! mkdir "$LOCKDIR" 2>/dev/null; do
     p=$(cat "$LOCKDIR/pid" 2>/dev/null); stale=0
-    if [[ -n $p ]]; then kill -0 "$p" 2>/dev/null || stale=1
+    if [[ -n $p ]]; then
+      if ! kill -0 "$p" 2>/dev/null; then stale=1
+      elif (( $(now) - $(mtime "$LOCKDIR/pid") >= LOCK_MAX_MINUTES * 60 )); then
+        take_hung_lock "$p" && continue
+      fi
     elif (( $(now) - $(mtime "$LOCKDIR") > 10 )); then stale=1; fi
     if (( stale )); then rm -rf "$LOCKDIR"; continue; fi
-    (( waited >= max )) && return 1
+    [[ -n $REQUEST && ! -e $REQUEST ]] && return 2   # the pass that holds the lock did our sync for us
+    (( waited >= max )) && { lock_busy "$p"; return 1; }
     sleep 1; waited=$(( waited + 1 ))
   done
   print $$ > "$LOCKDIR/pid"
@@ -163,6 +184,95 @@ acquire_lock() {
 release_lock() {   # only the top-level process (not a sync subshell) releases the lock
   (( ZSH_SUBSHELL == 0 )) || return 0
   [[ "$(cat "$LOCKDIR/pid" 2>/dev/null)" == "$$" ]] && rm -rf "$LOCKDIR"
+}
+lock_beat() {   # the holder (or one of its subshells, which share $$) shows it's making progress
+  [[ -f $LOCKDIR/pid && "$(<$LOCKDIR/pid)" == "$$" ]] && touch "$LOCKDIR/pid" 2>/dev/null
+  return 0
+}
+
+ours_cmd() { [[ $1 == (|*/)zsh' '*/overleaf-sync(|' '*) ]]; }   # a command line of this script
+tree_of() {   # pid $1 and its descendants, deepest first
+  local c
+  for c in $(pgrep -P "$1" 2>/dev/null); do tree_of "$c"; done
+  print -r -- "$1"
+}
+kill_ours() {   # stop pid $1 and its descendants that run this script (TERM, then KILL).
+                # Nothing else is ever killed: any other descendant (git, sleep...) is only logged.
+  local p c i
+  local -a ours
+  for p in ${(f)"$(tree_of "$1")"}; do
+    [[ $p == <1-> && $p != $$ ]] || continue
+    c=$(ps -o command= -p "$p" 2>/dev/null) || continue   # already gone
+    if ours_cmd "$c"; then ours+=("$p")
+    else log "  left running (not an overleaf-sync process): pid $p: ${c[1,160]}"; fi
+  done
+  (( ${#ours} )) || return 0
+  kill -TERM "${ours[@]}" 2>/dev/null
+  for (( i = 0; i < 25; i++ )); do   # up to 5 s to exit
+    for p in "${ours[@]}"; do kill -0 "$p" 2>/dev/null && break; p=""; done
+    [[ -z $p ]] && return 0
+    nap 20
+  done
+  for p in "${ours[@]}"; do   # still there (e.g. a deadlocked fork with signals blocked)
+    c=$(ps -o command= -p "$p" 2>/dev/null) && ours_cmd "$c" && kill -KILL "$p" 2>/dev/null
+  done
+  return 0
+}
+
+take_hung_lock() {   # $1 = holder pid: alive, but no progress for LOCK_MAX_MINUTES
+  local p=$1 c t held first=0
+  [[ "$(cat "$LOCKDIR/pid" 2>/dev/null)" == "$p" ]] || return 1   # released or taken meanwhile
+  t=$(mtime "$LOCKDIR"); held=$(( ($(now) - t) / 60 ))
+  if c=$(ps -o command= -p "$p" 2>/dev/null) && ours_cmd "$c"; then
+    if [[ "$(cat "$STATE/hung_notified" 2>/dev/null)" != "$p $t" ]]; then   # notify once per hung holder,
+      print -r -- "$p $t" > "$STATE/hung_notified"; first=1                 # even if two workers find it
+    fi
+    log "lock held by pid $p ($c) for $held min, no progress for over $LOCK_MAX_MINUTES min: looks hung; stopping it and freeing the lock"
+    # notify before killing: if the holder is the launchd tick, launchd kills its whole process
+    # group (lock-watch included) as soon as it dies
+    (( first )) && notify "An Overleaf sync was stuck (no progress for $LOCK_MAX_MINUTES min), so it was stopped. Syncing has resumed."
+    kill_ours "$p"
+  elif kill -0 "$p" 2>/dev/null && [[ -n $c ]]; then
+    log "lock pid $p is not an overleaf-sync process (${c[1,160]}): its holder is gone; taking the lock"
+  else
+    kill -0 "$p" 2>/dev/null && return 1   # couldn't look at the holder (ps failed): leave it for now
+  fi
+  [[ "$(cat "$LOCKDIR/pid" 2>/dev/null)" == "$p" ]] && rm -rf "$LOCKDIR"
+  return 0
+}
+
+lock_busy() {   # $1 = holder pid; a worker is giving up on the lock. If the same holder has had it
+                # for over LOCK_MAX_MINUTES (slow but still making progress), tell the user, once.
+  local p=$1 t
+  t=$(mtime "$LOCKDIR")
+  (( t > 0 && $(now) - t >= LOCK_MAX_MINUTES * 60 )) || return 0
+  [[ "$(cat "$STATE/busy_notified" 2>/dev/null)" == "$p $t" ]] && return 0
+  print -r -- "$p $t" > "$STATE/busy_notified"
+  log "lock held by pid $p for $(( ($(now) - t) / 60 )) min (still making progress); other syncs are waiting"
+  notify "Overleaf sync has been busy for over $LOCK_MAX_MINUTES min, so edits may reach Overleaf late. If it gets stuck, it will be stopped automatically."
+}
+
+run_bounded() {   # $1 = project name, then a command: run it in a subshell, stopped after REPO_TIMEOUT_MINUTES
+  local name=$1 pid start=$SECONDS rc
+  shift
+  ( "$@" ) &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( SECONDS - start >= REPO_TIMEOUT_MINUTES * 60 )); then
+      log "$name: sync still running after $REPO_TIMEOUT_MINUTES min; stopping it and going on"
+      kill_ours "$pid"
+      wait "$pid" 2>/dev/null
+      if [[ ! -f $STATE/timeout-$name ]]; then   # once, until this project syncs within the limit again
+        touch "$STATE/timeout-$name"
+        notify "Syncing “$name” got stuck for $REPO_TIMEOUT_MINUTES min and was stopped. It will be retried."
+      fi
+      return 1
+    fi
+    nap 20
+  done
+  wait "$pid" 2>/dev/null; rc=$?
+  [[ -f $STATE/timeout-$name ]] && rm -f "$STATE/timeout-$name"
+  return $rc
 }
 
 # ---- git helpers -----------------------------------------------------------------------
@@ -252,11 +362,14 @@ clear_conflict() { rm -f "$STATE/conflicts/$1"; }
 # non-clashing change from both sides, and save the local copy of each clashing file so the
 # local edit can be put back by hand (Claude is told about it on the next prompt).
 # Gives up (returns 1, caller aborts and pauses) on anything but plain text edits on both sides.
-auto_resolve() {   # $1 = id, $2 = dir; cwd is the repo, a rebase is in progress
+# Returns 2 if no rebase is in progress: git refused to start it (e.g. a file changed after the
+# commit, or index.lock), which is not a clash.
+auto_resolve() {   # $1 = id, $2 = dir; cwd is the repo, after a failed rebase
   local id=$1 dir=$2 g f n=0 stamp=$(date +%Y%m%d-%H%M%S)
   local save="$STATE/autoresolved/$id-$stamp" rec="$STATE/autoresolved/$id"
   local -a files saved
   g=$(git rev-parse --git-dir)
+  [[ -d $g/rebase-merge || -d $g/rebase-apply ]] || return 2
   while [[ -d $g/rebase-merge || -d $g/rebase-apply ]]; do
     (( ++n > 50 )) && return 1
     files=("${(@f)$(git diff --name-only --diff-filter=U)}")
@@ -284,6 +397,10 @@ auto_resolve() {   # $1 = id, $2 = dir; cwd is the repo, a rebase is in progress
     }
   done
   saved=(${(u)saved})
+  if (( ! ${#saved} )); then   # the rebase stopped, but no lines clashed: nothing to put back
+    log "${dir:t}: rebase onto Overleaf finished (no clashing edits)"
+    return 0
+  fi
   { print -r -- "$dir"; print -r -- "$save"; print -l -- $saved; } > "$rec"
   log "AUTO-RESOLVED conflict in $dir: kept Overleaf's version of clashing lines in ${(j:, :)saved}; local copies in $save"
   notify "“${dir:t}”: edits clashed with Overleaf. Kept Overleaf's lines; your version is saved — ask Claude to put it back."
@@ -296,6 +413,10 @@ sync_repo() {   # $1 = repo dir, $2 = tick|now. Commit local edits, rebase on Ov
   name=${dir:t}
   cd "$dir" || return 1
   g=$(git rev-parse --git-dir)
+  # a git command is still at work here (e.g. left running when a stuck sync was stopped): wait
+  if [[ -f $g/index.lock ]] && (( $(now) - $(mtime "$g/index.lock") < LOCK_MAX_MINUTES * 60 )); then
+    log "$name: another git command is still running here (index.lock); will retry"; return 0
+  fi
   if [[ -d $g/rebase-merge || -d $g/rebase-apply || -f $g/MERGE_HEAD ]]; then
     set_conflict "$id" "$dir"; return 1
   fi
@@ -325,12 +446,23 @@ sync_repo() {   # $1 = repo dir, $2 = tick|now. Commit local edits, rebase on Ov
 
   up=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || up=origin/master
   git fetch -q origin 2>>"$LOG" || { log "$name: fetch failed (offline?)"; return 1; }
-  if ! git rebase -q "$up" >/dev/null 2>&1; then
-    if ! auto_resolve "$id" "$dir"; then
+  local err rc nr="$STATE/norebase-$id"
+  if ! err=$(git rebase -q "$up" 2>&1 >/dev/null); then
+    auto_resolve "$id" "$dir"; rc=$?
+    if (( rc == 2 )); then   # git wouldn't start the rebase: retry next pass; tell the user only if it persists
+      log "$name: couldn't rebase onto Overleaf (${${err%%$'\n'*}:-git rebase failed}); will retry"
+      if [[ ! -f $nr ]]; then touch "$nr"
+      elif [[ ! -s $nr ]] && (( $(now) - $(mtime "$nr") >= LOCK_MAX_MINUTES * 60 )); then
+        print notified > "$nr"
+        notify "“$name” hasn't synced for over $LOCK_MAX_MINUTES min: git can't rebase it onto Overleaf (see the sync log). Ask Claude to look at it."
+      fi
+      return 1
+    elif (( rc )); then
       git rebase --abort >/dev/null 2>&1
       set_conflict "$id" "$dir"; return 1
     fi
   fi
+  [[ -f $nr ]] && rm -f "$nr"
   if (( $(git rev-list --count "$up..HEAD") > 0 )); then
     git push -q origin "HEAD:${up#origin/}" 2>>"$LOG" || { log "$name: push rejected, retrying next pass"; return 1; }
     log "$name: pushed to Overleaf"
@@ -345,12 +477,65 @@ needs_sync() {   # dirty, unpushed, or recently worked on
   [[ -f $a ]] && (( $(now) - $(mtime "$a") < ACTIVE_HOURS * 3600 ))
 }
 
-sync_all() {
-  local d id
-  for d in "$OVERLEAF_DIR"/*(N/); do
-    id=$(is_overleaf_repo "$d") || continue
-    needs_sync "$d" "$id" && ( sync_repo "$d" "$1" )
+sync_if_needed() {   # $1 = dir, $2 = tick|now (runs in sync_all's time-limited subshell)
+  local id
+  id=$(is_overleaf_repo "$1") || return 0
+  needs_sync "$1" "$id" || return 0
+  sync_repo "$1" "$2"
+}
+
+# "sync FOLDER" leaves a request file (holding the folder) in $STATE/requests while it waits for the
+# lock. A pass serves the requests before each project, so a slow pass (18 min on 2026-12-24) no longer
+# holds them up. A request whose "sync" gave up waiting stays, and the next pass serves it.
+serve_requests() {
+  local r d
+  local -A files
+  for r in "$STATE"/requests/*(N.Om); do d=$(<$r); files[$d]+=$r$TAB; done
+  for d in "${(@k)files}"; do
+    [[ -n $d && -d $d ]] && { lock_beat; run_bounded "${d:t}" sync_repo "$d" now; }
+    rm -f -- ${(ps:\t:)files[$d]}   # only those seen before the sync began
   done
+  return 0
+}
+
+sync_all() {   # $1 = tick|now, $2 = full (no time cap). Each project runs in its own time-limited
+               # subshell. Projects you're working on (touched within ACTIVE_HOURS, newest first) go
+               # first. On a busy machine one check can take minutes and a pass of every project
+               # hours (2026-12-16), so unless $2 is full the others stop after PASS_MINUTES, and
+               # the next pass carries on from there.
+  local d id next f="$STATE/sweep_next"
+  local -i i start=$SECONDS
+  local -a act rest
+  local -A dir_of seen
+  [[ -f $KNOWN ]] && while IFS=$TAB read -r id d; do [[ -n $id && -d $d ]] && dir_of[$id]=${d:A}; done < "$KNOWN"
+  for id in "$STATE"/active/*(N.ommh-${ACTIVE_HOURS}:t); do   # newest first, no forks
+    d=${dir_of[$id]}
+    [[ -n $d && -z ${seen[$d]} ]] || continue
+    seen[$d]=1; act+=("$d")
+  done
+  for d in "$OVERLEAF_DIR"/*(N/); do d=${d:A}; [[ -n ${seen[$d]} ]] || rest+=("$d"); done
+  [[ -f $f ]] && next=$(<$f)
+  if [[ -n $next ]]; then   # start where the last capped pass stopped
+    for (( i = 2; i <= ${#rest}; i++ )); do
+      [[ ${rest[i]:t} == "$next" ]] && { rest=("${(@)rest[i,-1]}" "${(@)rest[1,i-1]}"); break; }
+    done
+  fi
+  for d in "${act[@]}"; do
+    serve_requests; lock_beat
+    run_bounded "${d:t}" sync_if_needed "$d" "$1"
+  done
+  for (( i = 1; i <= ${#rest}; i++ )); do
+    if [[ $2 != full ]] && (( i > 1 && SECONDS - start >= PASS_MINUTES * 60 )); then
+      print -r -- "${rest[i]:t}" > "$f"
+      log "pass stopped after $(( (SECONDS - start) / 60 )) min (busy machine); the next pass goes on from “${rest[i]:t}” ($(( ${#rest} - i + 1 )) projects left)"
+      return 0
+    fi
+    serve_requests; lock_beat
+    run_bounded "${rest[i]:t}" sync_if_needed "${rest[i]}" "$1"
+  done
+  serve_requests
+  [[ -f $f ]] && rm -f "$f"
+  return 0
 }
 
 # ---- Overleaf project list (unofficial: uses your browser session cookie) --------------
@@ -439,6 +624,7 @@ cmd_discover() {
   mkdir -p "$OVERLEAF_DIR"
   local problem="$STATE/discovery_problem" rc
   fetch_projects; rc=$?
+  lock_beat
   case $rc in
     0) rm -f "$problem" ;;
     2) print "no Overleaf session cookie is configured" > "$problem"; print "Discovery skipped: no session cookie."; return 0 ;;
@@ -484,7 +670,7 @@ cmd_discover() {
   local -A here known ign_at ign_name pname upd keep
   local id d name t rewrite=0 n_new=0 n_back=0 n_old=0 n_nodate=0 n_aged=0 n_held=0
   local cutoff=$(( $(now) - MAX_AGE_DAYS * 86400 ))
-  for d in "$OVERLEAF_DIR"/*(N/); do id=$(is_overleaf_repo "$d") && here[$id]=$d; done
+  for d in "$OVERLEAF_DIR"/*(N/); do lock_beat; id=$(is_overleaf_repo "$d") && here[$id]=$d; done
   [[ -f $KNOWN ]] && while IFS=$TAB read -r id d; do [[ -n $id ]] && known[$id]=$d; done < "$KNOWN"
   [[ -f $ign_r ]] && while IFS=$TAB read -r id name t; do
     [[ -z $id || $id == \#* ]] && continue
@@ -553,6 +739,7 @@ cmd_discover() {
       back=1
     fi
     d=$(unique_dir "$name" "$id")
+    lock_beat
     if git clone -q "https://$GIT_HOST/$id" "$d" 2>>"$LOG"; then
       write_excludes "$d"; known[$id]=$d
       if [[ -n ${ign_at[$id]} ]]; then unset "ign_at[$id]" "ign_name[$id]"; rewrite=1; fi
@@ -573,6 +760,7 @@ cmd_discover() {
     t=${upd[$id]}; d=${here[$id]}
     [[ -n ${pname[$id]} && -z ${keep[$id]} ]] || continue   # not in the list (archived…) or kept
     (( t > 0 && t < cutoff )) || continue
+    lock_beat
     if has_local_work "$d" "$id"; then
       n_held=$(( n_held + 1 )); continue
     fi
@@ -632,15 +820,22 @@ cmd_recent() {   # projects modified on Overleaf in the last N days (from the la
 
 cmd_sync() {
   load_config
-  acquire_lock 300 || { log "sync: busy"; return 0; }   # runs in the background (nohup), so it can wait out a slow pass
+  local root="" rc
+  if [[ -n $1 && $1 != --no-discover ]]; then
+    root=$(repo_root "$1") || { print -u2 "Not a git repository: $1"; return 1; }
+    print -r -- "$root" > "$STATE/requests/.$$" && mv "$STATE/requests/.$$" "$STATE/requests/$$" && REQUEST="$STATE/requests/$$"
+  fi
+  acquire_lock 300; rc=$?   # runs in the background (nohup), so it can wait out a slow pass
+  (( rc == 2 )) && return 0
+  (( rc )) && { log "sync: busy${root:+ (${root:t} is queued for the running or next pass)}"; return 0; }
   trap release_lock EXIT
   if [[ $1 == --no-discover ]]; then   # the stop hook: push edits only
     sync_all now
-  elif [[ -n $1 ]]; then
-    local root; root=$(repo_root "$1") || { print -u2 "Not a git repository: $1"; return 1; }
-    ( sync_repo "$root" now )
+  elif [[ -n $root ]]; then
+    rm -f "$REQUEST"
+    run_bounded "${root:t}" sync_repo "$root" now
   else   # "sync overleaf": every project, then look for new ones (user, 2026-12-08)
-    sync_all now
+    sync_all now full
     release_lock
     cmd_discover
   fi
@@ -650,12 +845,27 @@ cmd_tick() {   # launchd, every SYNC_INTERVAL seconds
   load_config; rotate_log
   acquire_lock 5 || return 0
   trap release_lock EXIT
+  spawn lock-watch $$   # launchd starts no new tick while this one runs, so nothing else would replace it if it hung
   sync_all tick
   release_lock
   # discovery (new projects in, aged-out projects out) also runs when Claude isn't being used
   if (( $(now) - $(mtime "$STATE/last_discover") >= AUTO_DISCOVER_MINUTES * 60 )); then
     cmd_discover >/dev/null
   fi
+  return 0
+}
+
+cmd_lock_watch() {   # $1 = pid of a running tick. While that tick runs, stop it if it holds the lock
+                     # with no progress for LOCK_MAX_MINUTES (the next tick then starts normally).
+  load_config
+  local p=$1 c
+  [[ $p == <1-> ]] || return 1
+  while kill -0 "$p" 2>/dev/null && c=$(ps -o command= -p "$p" 2>/dev/null) && ours_cmd "$c"; do
+    nap 3000
+    [[ -f $LOCKDIR/pid && "$(<$LOCKDIR/pid)" == "$p" ]] || continue
+    (( $(now) - $(mtime "$LOCKDIR/pid") >= LOCK_MAX_MINUTES * 60 )) || continue
+    take_hung_lock "$p"; return 0
+  done
   return 0
 }
 
@@ -676,7 +886,7 @@ context_notes() {   # stdout of SessionStart/UserPromptSubmit hooks is shown to 
   local ev=$1 id=$2 f
   local -a dirs=()
   if [[ $ev == start && -n $id ]]; then
-    print "[overleaf-sync] This folder is an Overleaf project that syncs automatically: it is pulled before each prompt, and edits are committed and pushed to Overleaf after each turn and every ~${SYNC_INTERVAL}s. Don't commit/pull/push yourself unless resolving a sync conflict. LaTeX build outputs, .claude/ and CLAUDE.md are kept local via .git/info/exclude."
+    print "[overleaf-sync] This folder is an Overleaf project. Whenever you (or an agent you started) write or edit files here, push them to Overleaf right away: after each batch of edits run '$BIN sync <folder>' (it commits, rebases on Overleaf and pushes) and check that ~/.overleaf-sync/sync.log says 'pushed to Overleaf'. If it is busy or stuck, commit and push with git yourself (git pull --rebase, then git push origin HEAD:main; never git reset --hard). Your push takes priority over the background sync, which also pulls before each prompt and pushes after each turn and every ~${SYNC_INTERVAL}s. LaTeX build outputs, .claude/ and CLAUDE.md are kept local via .git/info/exclude."
   fi
   for f in "$STATE"/conflicts/*(N); do dirs+=("$(<$f)"); done
   if (( ${#dirs} )) && [[ $ev == start || -f "$STATE/conflicts/$id" ]]; then
@@ -832,6 +1042,9 @@ DISCOVER_MINUTES=15            # minimum gap between project discoveries while C
 PROMPT_WAIT_SECONDS=8          # max time a prompt waits for the current project to pull
 MAX_AGE_DAYS=90                # keep only projects edited on Overleaf within this many days (older ones are removed locally)
 AUTO_DISCOVER_MINUTES=60       # background check for new/aged-out projects, even when Claude isn't in use
+LOCK_MAX_MINUTES=30            # a sync that makes no progress for this long is treated as hung: stopped, and the next one takes over
+REPO_TIMEOUT_MINUTES=20        # one project's sync is stopped after this long so the others still sync (keep below LOCK_MAX_MINUTES)
+PASS_MINUTES=5                 # on a busy machine a pass stops checking inactive projects after this long (projects you work on go first); the next pass resumes
 EOF
 }
 
@@ -986,6 +1199,7 @@ cmd_uninstall() {
 case ${1:-help} in
   hook)       cmd_hook "$2" ;;
   tick)       cmd_tick ;;
+  lock-watch) cmd_lock_watch "$2" ;;
   sync)       cmd_sync "$2" ;;
   discover)   cmd_discover ;;
   install)    cmd_install ;;

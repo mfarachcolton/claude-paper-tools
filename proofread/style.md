@@ -71,6 +71,9 @@ principles of clear writing, adapted to papers.
 - **Elements are "in" a set, never "of" a set:** "the keys in S", "each element in S", "every item in the
   array". Never "the keys of S" or "elements of the set". This applies only to membership: "the size of S" and
   "a subset of S" stay as they are.
+- **`xy/ab`, not `xy/(ab)`** (the user's rule for all papers and talks): a product in the denominator of an inline
+  fraction gets no parentheses: `$\log\log n/d\log\phi_d$`, `$dm/ny$`, `$e^{-t/12n}$`. Keep them around a sum, a
+  difference or a fraction (`/(d-1)`, `(n/y)/(n/d)`) and where they belong to something else (`(8d)!`).
 - **Math in prose:** say in words what a bound means at least once ("that is, the hash table can be filled
   completely"). Don't start a sentence with a symbol.
 

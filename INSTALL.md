@@ -1,12 +1,16 @@
 # Installing the paper tools (instructions for Claude Code)
 
-You are installing four tools for writing LaTeX papers with Claude Code:
+You are installing the tools for writing LaTeX papers with Claude Code:
 
 | Folder | What it is | Installed to |
 |---|---|---|
 | `skim/` | **skim** skill: reads the text selected in the Skim PDF viewer and maps it to the .tex source with SyncTeX; "?" explains or rewrites the selection | `~/.claude/skills/skim/` |
 | `proofread/` | **proofread** skill: copy-edits with numbered red/blue suggestions, accepted or rejected with "a 3", "r 5" | `~/.claude/skills/proofread/` |
 | `dblp-bridge/` | **dblp** skill plus a bridge that fetches from dblp.org through the user's browser (dblp blocks scripts) | `~/.claude/skills/dblp/` and `~/ClaudeTools/dblp-bridge/` |
+| `polish/` | **polish** skill: checks and shortens every proof, removes extra notation, searches the literature, proofreads | `~/.claude/skills/polish/` |
+| `updo/` | **updo** skill: writes `research-plan.md`, what to try to prove to move each paper to a stronger venue | `~/.claude/skills/updo/` |
+| `reeval/` | **reeval** skill: referees new results, puts them into the papers, reassesses merging, splitting and venues | `~/.claude/skills/reeval/` |
+| `arxiv/` | **arxiv** skill: gets arXiv PDFs and metadata (used by polish, updo and reeval) | `~/.claude/skills/arxiv/` |
 | `overleaf-sync/` | **Overleaf sync**: clones the user's Overleaf projects to `~/Overleaf` and syncs them both ways, with Claude Code hooks | `~/.overleaf-sync/` |
 
 ## Getting the files
@@ -63,7 +67,7 @@ Port them, keeping every command and output format the same, then install.
    For reading the selected text: xclip on X11 (https://github.com/astrand/xclip) or wl-clipboard on Wayland
    (https://github.com/bugaevc/wl-clipboard). Install with the distribution's package manager, asking the user first.
 2. **proofread:** works as is. Copy `SKILL.md`, `style.md`, `proofread.py` to `~/.claude/skills/proofread/`;
-   `chmod +x proofread.py`.
+   `chmod +x proofread.py`. Also as is: copy `arxiv/`, `polish/`, `updo/` and `reeval/` to `~/.claude/skills/`.
 3. **skim → Zathura:** copy `skim/` to `~/.claude/skills/skim/` and rewrite `skim.py` for Zathura. Keep the same
    commands and exactly the same output of `where` (lines `PDF: …`, `TEXT: …`, `PAGE n: file.tex:a-b`, `NOTE: …`),
    because `proofread.py` parses it.

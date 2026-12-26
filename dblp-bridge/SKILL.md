@@ -95,4 +95,4 @@ When the user runs `/dblp` alone (or asks to "dblp-ify" the citations), do the w
 8. **Report** a table old key(s) → DBLP key, plus anything you couldn't match, any judgment calls (e.g. arXiv mapped to the published
    version), and which entries changed during cleanup.
 
-In Overleaf-synced folders, don't commit or push; the sync does it.
+In an overleaf-sync folder, push right after editing: `~/.overleaf-sync/bin/overleaf-sync sync .`, then check that ~/.overleaf-sync/sync.log says "pushed to Overleaf" (if it's busy or stuck, commit and push with git yourself). Don't wait for the background sync.
