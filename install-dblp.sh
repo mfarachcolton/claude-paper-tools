@@ -25,7 +25,7 @@ if [ "$(uname)" = Darwin ]; then
   echo "  1. Install the Tampermonkey extension in Safari (https://www.tampermonkey.net/?browser=safari) and turn it on"
   echo "     in Safari > Settings > Extensions, allowed on dblp.org."
   echo "  2. Run:  ~/ClaudeTools/dblp-bridge/dblp install     (opens the bridge script in Safari: click Install)"
-  echo "  3. Test: ~/ClaudeTools/dblp-bridge/dblp search \"cuckoo hashing\" -n 3"
+  echo "  3. Test: ~/ClaudeTools/dblp-bridge/dblp search \"strongly history-independent hashing\" -n 3"
   echo "     If Tampermonkey asks to allow a connection to 127.0.0.1, choose Always allow and run the test again."
 else
   echo "On Linux the bridge needs a small change (it opens the browser with a Mac command). Open Claude Code and say:"
