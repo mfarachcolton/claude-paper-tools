@@ -38,6 +38,8 @@ The rules live in `SKILL.md`; edit them there and re-run the setup `.command`.
 - Only `https://dblp.org/` URLs are accepted by both the broker and the userscript; the broker rejects other Host headers.
 - Requests are spaced 1.5 s apart; 429s are retried using Retry-After. Cache: `~/.cache/dblp-bridge` (bib 30 d, search 1 d).
 - Safari throttles background tabs, which only adds latency. Keep the tab in a window of its own if it feels slow.
+- A background tab can hang in mid-request (amber dot). It holds the one-tab-at-a-time lock, so new dblp tabs wait behind it
+  (grey dot). The tool reloads such a tab by itself; it touches only `https://dblp.org/` home-page tabs.
 - Broker exits after 4 h idle; log at `~/.cache/dblp-bridge/server.log`. Env: `DBLP_BRIDGE_PORT`, `DBLP_BROWSER`.
 - Automatic fallback: if the bridge errors twice, the skill tells Claude to switch to Claude in Chrome (open a dblp.org tab
   in Chrome, fetch `/rec/<key>.bib` and the search API from it). Slower and uncached, but needs no userscript. It only

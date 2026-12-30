@@ -35,6 +35,12 @@ curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/ma
 [INSTALL.md](INSTALL.md)). Overleaf sync needs an Overleaf plan with
 [Git integration](https://www.overleaf.com/learn/how-to/Git_integration).
 
+For only the dblp skill, paste *"Install only the dblp skill from https://github.com/mfarachcolton/claude-paper-tools, following Only dblp in INSTALL.md there"* into Claude Code, or run:
+
+```
+curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/main/install-dblp.sh | sh
+```
+
 To update later, tell Claude: *"Update the paper tools in ~/ClaudePaperTools."*
 
 ## Workflow for a research project

@@ -17,6 +17,9 @@ Never WebFetch/curl dblp.org directly; it returns a bot-check page. Use `~/Claud
 - Results are cached in ~/.cache/dblp-bridge; requests are throttled, so batch keys in one `bib` call.
 - To find a paper: `search` first, confirm the hit's title/authors/year match, then `bib <key>`.
 - Keep the `DBLP:` key unless the project uses another convention; don't invent fields. Always apply the **Cleanup** rules below before an entry goes into a .bib.
+- If the bridge says no tab is connected, look before asking the user about Tampermonkey: the usual cause is a background
+  dblp tab that hangs in mid-request and blocks the others, and the tool reloads such tabs by itself. The dot at the bottom
+  right of a dblp tab shows its state: green = connected, amber = stuck in a request, grey = waiting behind another tab.
 - If the bridge fails, retry once; if it fails again, switch to the **Chrome fallback** below for the rest of the task. Never try to get around the bot check any other way (no curl/WebFetch tricks).
 
 ## Chrome fallback (when the Safari bridge errors)

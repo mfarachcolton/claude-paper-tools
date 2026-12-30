@@ -206,19 +206,55 @@ def ensure_broker():
     die(f"could not start broker (see {CACHE / 'server.log'})")
 
 
-def ensure_browser(st, wait=90):
-    if st["alive"]:
-        return
-    app = os.environ.get("DBLP_BROWSER", "Safari")
-    eprint(f"dblp: no browser tab connected; opening dblp.org in {app} (background)...")
-    subprocess.run(["open", "-g", "-a", app, "https://dblp.org/"])
-    end = time.time() + wait
+def wait_alive(secs):
+    end = time.time() + secs
     while time.time() < end:
-        time.sleep(1)
         st = broker_status()
         if st and st["alive"]:
+            return True
+        time.sleep(1)
+    return False
+
+
+FREE_STUCK = """tell application "Safari"
+ repeat with w in windows
+  repeat with t in tabs of w
+   try
+    if URL of t is "https://dblp.org/" then
+     with timeout of 5 seconds
+      do JavaScript "(function(){var d=document.querySelector('div[title=\\"dblp bridge\\"]');if(d&&d.style.background==='rgb(224, 161, 0)')location.reload()})()" in t
+     end timeout
+    end if
+   end try
+  end repeat
+ end repeat
+end tell"""
+
+
+def free_stuck_tab():
+    """A background tab can hang in mid-request. It then holds the lock that lets only one tab poll, and every other
+    dblp tab waits behind it. Reload home-page tabs whose dot is still amber (never pages the user is reading)."""
+    try:
+        subprocess.run(["osascript", "-e", FREE_STUCK], capture_output=True, timeout=30)
+    except Exception:
+        pass
+
+
+def ensure_browser(st, wait=60):
+    if st["alive"] or wait_alive(8):
+        return
+    app = os.environ.get("DBLP_BROWSER", "Safari")
+    if app == "Safari":
+        free_stuck_tab()
+        if wait_alive(12):
             return
-    die("no dblp.org tab connected. Is the Tampermonkey script installed and enabled? Try `dblp install`.")
+    eprint(f"dblp: no browser tab connected; opening dblp.org in {app} (background)...")
+    subprocess.run(["open", "-g", "-a", app, "https://dblp.org/"])
+    if wait_alive(wait):
+        return
+    die("no dblp.org tab connected, although stuck tabs were reloaded and a new one was opened. Look at the dot at the "
+        "bottom right of the dblp tabs before blaming Tampermonkey: grey = waiting behind another tab, amber = stuck in "
+        "a request, red = broker down, no dot = the script is not running there.")
 
 
 def direct(url):
@@ -241,10 +277,16 @@ def direct(url):
 def via_browser(url):
     st = ensure_broker()
     ensure_browser(st)
+    freed = False
     for _ in range(6):
         try:
             res = call("POST", "/fetch", {"url": url, "timeout": 60}, timeout=75)
         except urllib.error.HTTPError as e:
+            if e.code == 504 and not freed:  # the tab hung in mid-request
+                freed = True
+                free_stuck_tab()
+                ensure_browser(broker_status() or ensure_broker())
+                continue
             die(f"{url}: {e.read().decode()[:200]}")
         s = res["status"]
         if s == "200" and CHALLENGE in res["body"][:2000]:

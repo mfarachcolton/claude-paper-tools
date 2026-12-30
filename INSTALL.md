@@ -13,6 +13,17 @@ You are installing the tools for writing LaTeX papers with Claude Code:
 | `arxiv/` | **arxiv** skill: gets arXiv PDFs and metadata (used by polish, updo and reeval) | `~/.claude/skills/arxiv/` |
 | `overleaf-sync/` | **Overleaf sync**: clones the user's Overleaf projects to `~/Overleaf` and syncs them both ways, with Claude Code hooks | `~/.overleaf-sync/` |
 
+## Only dblp
+
+If the user asked for only the dblp skill, install just that and skip everything else in this file:
+
+1. Run `curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/main/install-dblp.sh | sh`.
+   It clones (or updates) this repository in `~/ClaudePaperTools` and copies `SKILL.md` and `prune_fields.py` to
+   `~/.claude/skills/dblp/` and `dblp`, `dblp-bridge.user.js` and `README.md` to `~/ClaudeTools/dblp-bridge/`.
+2. macOS: do step 3 of the macOS section below (Tampermonkey, then `~/ClaudeTools/dblp-bridge/dblp install`, then the
+   test search). Linux: do step 4 of the Linux section.
+3. Tell the user to quit and reopen Claude Code so it loads the skill. To update later, run step 1 again.
+
 ## Getting the files
 
 ```
