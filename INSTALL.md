@@ -29,6 +29,17 @@ If the user asked for only the dblp skill, install just that and skip everything
    test search). Linux: do step 4 of the Linux section.
 3. Tell the user to quit and reopen Claude Code so it loads the skill. To update later, run step 1 again.
 
+## Only api
+
+If the user asked for only the api skill, install just that and skip everything else in this file:
+
+1. Run `curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/main/install-api.sh | sh`.
+   It clones (or updates) this repository in `~/ClaudePaperTools` and copies `SKILL.md` and `api.sh` to
+   `~/.claude/skills/api/`.
+2. macOS: do step 5 of the macOS section below (the user stores their own API key, then `api.sh check`). Linux: do
+   step 6 of the Linux section.
+3. Tell the user to quit and reopen Claude Code so it loads the skill. To update later, run step 1 again.
+
 ## Getting the files
 
 ```

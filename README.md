@@ -50,6 +50,12 @@ For only the dblp skill, paste *"Install only the dblp skill from https://github
 curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/main/install-dblp.sh | sh
 ```
 
+For only the api skill, paste *"Install only the api skill from https://github.com/mfarachcolton/claude-paper-tools, following Only api in INSTALL.md there"* into Claude Code, or run:
+
+```
+curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/main/install-api.sh | sh
+```
+
 To update later, tell Claude: *"Update the paper tools in ~/ClaudePaperTools."*
 
 ## Workflow for a research project
