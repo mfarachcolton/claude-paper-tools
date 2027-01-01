@@ -93,7 +93,7 @@ State results early and precisely, put intuition before formalism, and keep each
 
 Proofs that you rewrote are new proofs. Before finishing:
 
-- Give each paper to a fresh subagent that did not write it. Don't tell it what you believe. Ask it to refute each new or
+- Give each paper to a fresh subagent that did not write it, started with `model: "fable"` if your plan includes Fable (otherwise the session's model). Don't tell it what you believe. Ask it to refute each new or
   changed proof, to check that each cited result says what is claimed, and to run `diff` against the starting commit.
 - Fix what it finds, and have the fixes rechecked. Stop when a round finds no error. Report anything still open.
 - Run `unused` and `diff` yourself, and read every CHANGED and REMOVED statement.

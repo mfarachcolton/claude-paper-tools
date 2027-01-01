@@ -27,7 +27,7 @@ Make a table: result, one-line statement, source, the paper it belongs to, the s
 
 ## 2. Referee it
 
-One fresh subagent per cluster of results (at most eight), in parallel, read-only on the project. Each gets the
+One fresh subagent per cluster of results (at most eight), started with `model: "fable"` if your plan includes Fable (otherwise the session's model), in parallel, read-only on the project. Each gets the
 statement, the file, and this instruction: try to refute it. Don't tell it what you hope. It must
 
 - read every proof line by line (polish skill, section 3) and test by computer what can be tested, including small
@@ -50,7 +50,7 @@ own check. Only **correct** and **repaired** results go into a paper.
   and decide it in step 4. Don't write it twice.
 - One writer per file. Writers follow the polish skill (sections 3 to 7) and `~/.claude/skills/proofread/style.md`.
   Keep page limits. BibTeX only via the dblp skill. Notes that were absorbed stay where they are.
-- A fresh subagent rechecks each changed paper. Build it: no undefined references or citations. Push after each batch
+- A fresh subagent (`model: "fable"` if your plan includes Fable (otherwise the session's model)) rechecks each changed paper. Build it: no undefined references or citations. Push after each batch
   (`~/.overleaf-sync/bin/overleaf-sync sync <clone>`, then check sync.log).
 - In `research-plan.md`, mark each target reached: proved (where), refuted, or still open.
 

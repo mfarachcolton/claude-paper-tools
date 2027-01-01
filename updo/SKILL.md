@@ -18,7 +18,7 @@ plan (`publication-plan.md` or `.tex` at the project root, or the README; if the
 Record for each paper: current target venue and odds, the headline theorem, what a referee will see as its weakness
 (gap between bounds, conditional hypothesis, special model, log factors, only a special case).
 
-For several papers, use one subagent per paper, in parallel, each told to read this file. Each returns its paper's
+Give the research planning to subagents started with `model: "fable"` if your plan includes Fable (otherwise the session's model): one per paper (also when there is only one paper), in parallel, each told to read this file. Each returns its paper's
 section (step 3 format); the main session writes the file.
 
 ## 2. Find the upgrades
