@@ -23,6 +23,9 @@ changed, and tell Claude what to do. You edit your Overleaf projects locally and
   conferences without inventing motivation, as numbered edits you accept or reject.
 - **Review co-authors' changes.** `/overleaf-review` marks what changed on Overleaf in red and blue and fact-checks the
   new text for made-up citations and claims.
+- **Run a task on API credits.** `/api <task>` gathers the context, sends the task to a separate Claude that is
+  billed to your own Claude API key, with a spending cap, and reports back. Your project is left unchanged unless you
+  ask otherwise.
 - **Overleaf sync.** Your Overleaf projects live as git clones in `~/Overleaf` and stay synchronized with Overleaf
   both ways, so you work locally and co-authors see the changes on Overleaf seconds later.
 

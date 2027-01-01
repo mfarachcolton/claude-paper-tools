@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Installs the Claude Code paper tools on this Mac: the skim, proofread, dblp, arxiv, polish, updo, reeval,
-# pods-intro, spaa-intro, area-style, overleaf-review skills, the dblp bridge, and Overleaf sync. Safe to run again (it updates what is there).
+# api, pods-intro, spaa-intro, area-style, overleaf-review skills, the dblp bridge, and Overleaf sync. Safe to run again (it updates what is there).
 #   Double-click it, or run:  zsh "Install Paper Tools.command"
 #   --no-prompt   don't stop to ask for the Overleaf token and cookie (Claude uses this; it walks you through them)
 src=${0:A:h}
@@ -23,7 +23,7 @@ if command -v latexmk >/dev/null 2>&1 || [[ -x /Library/TeX/texbin/latexmk ]]; t
 else todo "Install MacTeX (LaTeX with latexmk): https://tug.org/mactex/"; fi
 
 print "\n== Installing the Claude skills"
-for d in skim proofread dblp-bridge arxiv polish updo reeval pods-intro spaa-intro area-style overleaf-review; do
+for d in api skim proofread dblp-bridge arxiv polish updo reeval pods-intro spaa-intro area-style overleaf-review; do
   [[ -d $src/$d ]] || { print "Missing folder $src/$d"; exit 1; }
 done
 mkdir -p ~/.claude/skills/{skim,proofread,dblp,arxiv,polish,updo,reeval} ~/ClaudeTools/dblp-bridge
@@ -32,15 +32,17 @@ cp "$src"/proofread/{SKILL.md,style.md,proofread.py} ~/.claude/skills/proofread/
 cp "$src"/dblp-bridge/{SKILL.md,prune_fields.py} ~/.claude/skills/dblp/
 cp "$src"/polish/{SKILL.md,polish.py} ~/.claude/skills/polish/
 for d in arxiv updo reeval pods-intro spaa-intro; do mkdir -p ~/.claude/skills/$d; cp "$src/$d/SKILL.md" ~/.claude/skills/$d/; done
-mkdir -p ~/.claude/skills/{area-style,overleaf-review}
+mkdir -p ~/.claude/skills/{area-style,overleaf-review,api}
+cp "$src"/api/{SKILL.md,api.sh} ~/.claude/skills/api/
+chmod 755 ~/.claude/skills/api/api.sh
 cp "$src"/area-style/{SKILL.md,measure.py,econ.md,automata.md} ~/.claude/skills/area-style/
 cp "$src"/overleaf-review/{SKILL.md,review.py} ~/.claude/skills/overleaf-review/
 chmod 755 ~/.claude/skills/overleaf-review/review.py
 cp "$src"/dblp-bridge/{dblp,dblp-bridge.user.js,README.md} ~/ClaudeTools/dblp-bridge/
 chmod 755 ~/.claude/skills/skim/skim.py ~/.claude/skills/proofread/proofread.py \
           ~/.claude/skills/dblp/prune_fields.py ~/.claude/skills/polish/polish.py ~/ClaudeTools/dblp-bridge/dblp
-xattr -cr ~/.claude/skills/{skim,proofread,dblp,arxiv,polish,updo,reeval,pods-intro,spaa-intro,area-style,overleaf-review} ~/ClaudeTools/dblp-bridge 2>/dev/null
-ok "skim, proofread, dblp, arxiv, polish, updo, reeval, pods-intro, spaa-intro, area-style, overleaf-review skills (in ~/.claude/skills)"
+xattr -cr ~/.claude/skills/{skim,proofread,dblp,arxiv,polish,updo,reeval,pods-intro,spaa-intro,area-style,overleaf-review,api} ~/ClaudeTools/dblp-bridge 2>/dev/null
+ok "skim, proofread, dblp, arxiv, polish, updo, reeval, pods-intro, spaa-intro, area-style, overleaf-review, api skills (in ~/.claude/skills)"
 ok "dblp bridge (in ~/ClaudeTools/dblp-bridge)"
 defaults write -app Skim SKAutoReloadFileUpdate -bool true 2>/dev/null && ok "Skim set to reload the PDF after each build"
 
@@ -65,6 +67,10 @@ if [[ -z $CPT_SKIP_OVERLEAF ]]; then
   (( need_token ))  && todo "Overleaf Git token, then:  $OS set-token --clipboard"
   (( need_cookie )) && todo "Overleaf session cookie, then:  $OS set-cookie --clipboard"
 fi
+
+print "\n== api skill"
+if security find-generic-password -s api-skill >/dev/null 2>&1; then ok "Claude API key in the Keychain"
+else todo "Optional, for /api: a Claude API key (console.anthropic.com), stored by running this in Terminal:  security add-generic-password -U -a \"\$USER\" -s api-skill -w"; fi
 
 print "\n== dblp lookups"
 print "  dblp.org blocks scripts, so lookups go through a dblp.org tab in your Safari, using the Tampermonkey"

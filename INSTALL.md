@@ -15,6 +15,7 @@ You are installing the tools for writing LaTeX papers with Claude Code:
 | `pods-intro/` | **pods-intro** skill: adapts an introduction to PODS | `~/.claude/skills/pods-intro/` |
 | `spaa-intro/` | **spaa-intro** skill: adapts an introduction to SPAA | `~/.claude/skills/spaa-intro/` |
 | `overleaf-review/` | **overleaf-review** skill: marks up recent Overleaf changes and fact-checks them | `~/.claude/skills/overleaf-review/` |
+| `api/` | **api** skill: sends a task to a separate headless Claude billed to the user's own Claude API credits, with a spending cap | `~/.claude/skills/api/` |
 | `overleaf-sync/` | **Overleaf sync**: clones the user's Overleaf projects to `~/Overleaf` and syncs them both ways, with Claude Code hooks | `~/.overleaf-sync/` |
 
 ## Only dblp
@@ -69,7 +70,10 @@ secrets go in through the clipboard commands below, which read and then clear th
    If the user prefers Chrome or Firefox, Tampermonkey exists there too (https://www.tampermonkey.net/): set
    `DBLP_BROWSER` to that browser's app name (e.g. `export DBLP_BROWSER="Google Chrome"` in `~/.zshrc`).
 4. **Skim:** tell the user to select text with the Text tool (Tools > Text Tool).
-5. Tell the user to quit and reopen Claude Code so it loads the skills, then to open a session in one of the
+5. **api (optional).** It needs a Claude API key with credits (https://console.anthropic.com). The user runs this
+   **in their own Terminal** and pastes the key at its prompt, never into the chat:
+   `security add-generic-password -U -a "$USER" -s api-skill -w`. Then run `~/.claude/skills/api/api.sh check`.
+6. Tell the user to quit and reopen Claude Code so it loads the skills, then to open a session in one of the
    folders in `~/Overleaf`.
 
 ## Linux
@@ -108,4 +112,7 @@ Port them, keeping every command and output format the same, then install.
    Keep the Claude Code hooks it installs. Install it and do macOS step 2 (the cookie comes from the browser's
    developer tools). If the user would rather not, they can clone projects by hand: `git clone
    https://git.overleaf.com/<project id>` with username `git` and the token as password.
-6. Restart Claude Code, as on macOS.
+6. **api:** copy `api/` to `~/.claude/skills/api/` and port `api.sh`: it keeps the key in the macOS Keychain
+   (`security`), so use `secret-tool` (libsecret) or a file with mode 600 instead, both for `check` and for the
+   `apiKeyHelper` command. Never ask for the key in the chat.
+7. Restart Claude Code, as on macOS.
