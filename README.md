@@ -17,6 +17,12 @@ changed, and tell Claude what to do. You edit your Overleaf projects locally and
   stronger venue, how to attack them, and what to try first.
 - **Taking stock.** `/reeval` referees new results, puts the ones that survive into the papers, proposes merging or
   splitting papers (it asks first), and reassesses venues in a publication plan.
+- **Area style.** `/area-style` restructures a paper the way the best-written papers in its area are written (guides for
+  economics and computation, and for automata and games), without changing any claim.
+- **PODS and SPAA introductions.** `/pods-intro` and `/spaa-intro` adapt an algorithms introduction to those
+  conferences without inventing motivation, as numbered edits you accept or reject.
+- **Review co-authors' changes.** `/overleaf-review` marks what changed on Overleaf in red and blue and fact-checks the
+  new text for made-up citations and claims.
 - **Overleaf sync.** Your Overleaf projects live as git clones in `~/Overleaf` and stay synchronized with Overleaf
   both ways, so you work locally and co-authors see the changes on Overleaf seconds later.
 

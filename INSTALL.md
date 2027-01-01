@@ -11,6 +11,10 @@ You are installing the tools for writing LaTeX papers with Claude Code:
 | `updo/` | **updo** skill: writes `research-plan.md`, what to try to prove to move each paper to a stronger venue | `~/.claude/skills/updo/` |
 | `reeval/` | **reeval** skill: referees new results, puts them into the papers, reassesses merging, splitting and venues | `~/.claude/skills/reeval/` |
 | `arxiv/` | **arxiv** skill: gets arXiv PDFs and metadata (used by polish, updo and reeval) | `~/.claude/skills/arxiv/` |
+| `area-style/` | **area-style** skill: restructures a paper in the style of well-written papers in its area | `~/.claude/skills/area-style/` |
+| `pods-intro/` | **pods-intro** skill: adapts an introduction to PODS | `~/.claude/skills/pods-intro/` |
+| `spaa-intro/` | **spaa-intro** skill: adapts an introduction to SPAA | `~/.claude/skills/spaa-intro/` |
+| `overleaf-review/` | **overleaf-review** skill: marks up recent Overleaf changes and fact-checks them | `~/.claude/skills/overleaf-review/` |
 | `overleaf-sync/` | **Overleaf sync**: clones the user's Overleaf projects to `~/Overleaf` and syncs them both ways, with Claude Code hooks | `~/.overleaf-sync/` |
 
 ## Only dblp
@@ -77,7 +81,10 @@ Port them, keeping every command and output format the same, then install.
    D-Bus: Zathura (https://pwmt.org/projects/zathura/), or Okular (https://okular.kde.org) if the user prefers.
    For reading the selected text: xclip on X11 (https://github.com/astrand/xclip) or wl-clipboard on Wayland
    (https://github.com/bugaevc/wl-clipboard). Install with the distribution's package manager, asking the user first.
-2. **proofread:** works as is. Copy `SKILL.md`, `style.md`, `proofread.py` to `~/.claude/skills/proofread/`;
+2. **area-style, pods-intro, spaa-intro, overleaf-review:** work as is; copy each folder to `~/.claude/skills/`
+   (overleaf-review needs latexdiff, part of TeX Live).
+
+   **proofread:** works as is. Copy `SKILL.md`, `style.md`, `proofread.py` to `~/.claude/skills/proofread/`;
    `chmod +x proofread.py`. Also as is: copy `arxiv/`, `polish/`, `updo/` and `reeval/` to `~/.claude/skills/`.
 3. **skim → Zathura:** copy `skim/` to `~/.claude/skills/skim/` and rewrite `skim.py` for Zathura. Keep the same
    commands and exactly the same output of `where` (lines `PDF: …`, `TEXT: …`, `PAGE n: file.tex:a-b`, `NOTE: …`),
