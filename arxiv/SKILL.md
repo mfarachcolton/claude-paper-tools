@@ -1,6 +1,7 @@
 ---
 name: arxiv
 description: Download arXiv PDFs and look up arXiv metadata. Use whenever an arXiv paper's PDF or abstract is needed (arxiv.org/abs/... or /pdf/... links, IDs like 2106.09685 or cs/0112017, CoRR entries from dblp).
+model: sonnet
 ---
 
 Get arXiv PDFs in this order; stop at the first that yields a real PDF.

@@ -1,6 +1,7 @@
 ---
 name: dblp
 description: Get BibTeX entries or search publications on dblp.org, and convert a LaTeX project's citations to cleaned-up dblp entries. Invoked as `/dblp` with no arguments, it converts every citation in the current project to DBLP keys and cleaned dblp BibTeX. dblp blocks WebFetch/curl (Anubis bot check), so use the local `dblp` bridge that fetches through the user's own Safari. Use whenever a dblp entry, dblp BibTeX key, or publication lookup is needed.
+model: sonnet
 ---
 
 Never WebFetch/curl dblp.org directly; it returns a bot-check page. Use `~/ClaudeTools/dblp-bridge/dblp`
@@ -78,6 +79,9 @@ Before adding an entry to a project's .bib, clean it (keep the `DBLP:` key; neve
 5. Rebuild the paper and check the .blg/.log for new BibTeX errors or undefined citations.
 
 ## `/dblp` with no arguments: convert the whole project
+
+Converting a whole project is routine: if the session is on a model larger than Sonnet, give it to one subagent started
+with `model: "sonnet"`, told to read this file, and check its result.
 
 When the user runs `/dblp` alone (or asks to "dblp-ify" the citations), do the whole conversion in the current LaTeX project:
 
