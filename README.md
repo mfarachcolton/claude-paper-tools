@@ -26,6 +26,9 @@ changed, and tell Claude what to do. You edit your Overleaf projects locally and
 - **Run a task on API credits.** `/api <task>` gathers the context, sends the task to a separate Claude that is
   billed to your own Claude API key, with a spending cap, and reports back. Your project is left unchanged unless you
   ask otherwise.
+- **Console** (macOS). A small local page at http://localhost:8790/: weather, this Mac's CPU load and memory
+  pressure, your Claude plan usage and API credit, and the first table of your publication plan. Install it by
+  itself: `curl -fsSL https://raw.githubusercontent.com/mfarachcolton/claude-paper-tools/main/install-console.sh | sh`
 - **Overleaf sync.** Your Overleaf projects live as git clones in `~/Overleaf` and stay synchronized with Overleaf
   both ways, so you work locally and co-authors see the changes on Overleaf seconds later.
 

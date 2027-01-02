@@ -40,6 +40,21 @@ If the user asked for only the api skill, install just that and skip everything 
    step 6 of the Linux section.
 3. Tell the user to quit and reopen Claude Code so it loads the skill. To update later, run step 1 again.
 
+## Only console
+
+macOS only. If the user asked for the console:
+
+1. Ask which city the weather should be for, then run
+   `git clone https://github.com/mfarachcolton/claude-paper-tools ~/ClaudePaperTools` (or `git -C ~/ClaudePaperTools pull`)
+   and `sh ~/ClaudePaperTools/install-console.sh --city "<city>"`.
+2. Walk the user through the three Safari steps the installer prints (the API credit tile reads the Console billing
+   page in their own Safari). They sign in and change the settings themselves.
+3. The table below the tiles is the first table of `publication-plan.tex` in their Overleaf clone
+   (`~/Overleaf/<project>`); this needs Overleaf sync (macOS steps 1 and 2 below). If several projects have one, the
+   newest is shown; pass `--plan <file>` to choose.
+4. If the usage tile still says there is no reading after a few minutes, Claude Code isn't signed in for command-line
+   use: the user runs `claude` in Terminal once and signs in with `/login`.
+
 ## Getting the files
 
 ```

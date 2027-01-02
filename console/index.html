@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Console</title>
+<base target="_blank">
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f3f3f1; --surface-1: #fcfcfb; --border: #e2e1dc;
+  --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #8a8984;
+  --grid: #ecebe7; --series-1: #2a78d6; --band: rgba(42,120,214,.10);
+  --good: #0a7f3f; --warn: #a86500; --crit: #c4302b; --marker: #6250d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface-0: #111110; --surface-1: #1a1a19; --border: #2c2c2a;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e86;
+    --grid: #262624; --series-1: #3987e5; --band: rgba(57,135,229,.16);
+    --good: #3fbf6f; --warn: #e0a030; --crit: #e66767; --marker: #9085e9;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--surface-0); color: var(--text-primary);
+  font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+footer { color: var(--text-muted); font-size: 12px; padding: 0 24px 20px; }
+main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 16px 24px 12px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; min-width: 0; }
+.card.wide { grid-column: 1 / -1; }
+.card h2 { font-size: 15px; margin: 0 0 2px; font-weight: 650; }
+.card .sub { color: var(--text-secondary); font-size: 13px; margin-bottom: 6px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile .label { color: var(--text-secondary); font-size: 13px; }
+.tile .value { font-size: 28px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tile .note { color: var(--text-muted); font-size: 12px; }
+.tile.has-pop { position: relative; cursor: help; }
+.tile .pop { display: none; box-sizing: border-box; position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; width: 346px; padding: 10px 12px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.18); font-size: 13px; line-height: 1.4; color: var(--text-primary); font-weight: 400; }
+.tile.has-pop:hover .pop { display: block; }
+.tile .pop.right { left: auto; right: 0; }
+.tile.flight .value { font-size: 22px; } .tile.flight .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fbar { height: 4px; background: var(--border); border-radius: 2px; margin-top: 6px; overflow: hidden; }
+.fbar span { display: block; height: 100%; background: var(--series-1); }
+.tile .pop svg.mini { display: block; } .tile .pop svg.mini text { fill: var(--text-muted); font-size: 10px; }
+.tile .pop p { margin: 0 0 6px; } .tile .pop ul { margin: 2px 0 0; padding-left: 16px; } .tile .pop .k { color: var(--text-secondary); }
+.hvac { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px;
+  padding-top: 10px; border-top: 1px solid var(--grid); }
+.hvac .value { font-size: 20px; }
+body.snap button:not(.dlv):not([disabled]) { display: none; }
+.now { font-size: 15px; margin: -4px 0 8px; font-variant-numeric: tabular-nums; }
+.hd { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; margin-bottom: 6px; }
+.hd h2, .hd .now { margin: 0; }
+.hvac .wx { font-size: 14px; font-weight: 500; color: var(--text-secondary); }
+.hvac .off { color: var(--text-muted); font-weight: 500; }
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { fill: var(--text-muted); font-size: 11px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 9px; font-size: 12px; color: var(--text-primary); box-shadow: 0 2px 8px rgba(0,0,0,.12);
+  white-space: nowrap; display: none; z-index: 2; }
+.tip .k { color: var(--text-secondary); }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-weight: 600; color: var(--text-secondary); font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+td { padding: 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+.muted { color: var(--text-muted); }
+.small { font-size: 12px; }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  border: 1px solid currentColor; white-space: nowrap; }
+.s-good { color: var(--good); } .s-warn { color: var(--warn); } .s-crit { color: var(--crit); } .s-info { color: var(--series-1); }
+tr.done td { opacity: .55; }
+button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface-0); color: var(--text-primary); cursor: pointer; }
+button:hover { border-color: var(--text-muted); }
+a { color: var(--series-1); text-decoration: none; } a:hover { text-decoration: underline; }
+a.pill:hover { text-decoration: none; background: var(--band); }
+.empty { color: var(--text-muted); padding: 8px 0; }
+.err { color: var(--crit); font-size: 12px; }
+.plan p { margin: 2px 0 10px; font-size: 13px; color: var(--text-secondary); }
+.plan td { font-size: 13px; line-height: 1.4; }
+.plan td.why { color: var(--text-secondary); font-size: 12px; }
+.plan .foot { color: var(--text-muted); font-size: 12px; margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <section class="card wide"><div class="tiles" id="tiles"></div></section>
+  <section class="card wide plan" id="plan"></section>
+</main>
+<footer id="meta">loading…</footer>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const tfmt = t => new Date(t).toLocaleTimeString("en-US", {hour: "numeric", minute: "2-digit"});
+const dfmt = s => s ? new Date(s.length === 10 ? s + "T12:00:00" : s).toLocaleDateString("en-US", {weekday: "short", month: "short", day: "numeric"}) : "";
+const ago = sec => { const m = Math.round((Date.now() / 1000 - sec) / 60); return m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
+
+// Current weather (Open-Meteo, refreshed every 10 minutes by the server): first tile of the top row (user, 2026-11-25).
+const WMO = {0: ["Clear", "☀️", "🌙"], 1: ["Mostly clear", "🌤️", "🌙"], 2: ["Partly cloudy", "⛅", "☁️"], 3: ["Overcast", "☁️"],
+  45: ["Fog", "🌫️"], 48: ["Freezing fog", "🌫️"], 51: ["Light drizzle", "🌦️"], 53: ["Drizzle", "🌦️"], 55: ["Heavy drizzle", "🌧️"],
+  56: ["Freezing drizzle", "🌧️"], 57: ["Freezing drizzle", "🌧️"], 61: ["Light rain", "🌦️"], 63: ["Rain", "🌧️"], 65: ["Heavy rain", "🌧️"],
+  66: ["Freezing rain", "🌧️"], 67: ["Freezing rain", "🌧️"], 71: ["Light snow", "🌨️"], 73: ["Snow", "🌨️"], 75: ["Heavy snow", "❄️"],
+  77: ["Snow grains", "🌨️"], 80: ["Showers", "🌦️"], 81: ["Showers", "🌧️"], 82: ["Heavy showers", "🌧️"], 85: ["Snow showers", "🌨️"],
+  86: ["Snow showers", "❄️"], 95: ["Thunderstorm", "⛈️"], 96: ["Thunderstorm, hail", "⛈️"], 99: ["Thunderstorm, hail", "⛈️"]};
+// Weather as two tiles: now (temp, sky, "High wind" only when high) and the rain forecast. Hovering the first plots today's
+// temperature and feels-like (and wind when high); hovering the second, when rain is coming, plots the chance of rain (user, 2026-12-09).
+function weatherTile(d) {
+  const o = d.outdoor || {};
+  if (o.temp_f == null) return `<div class="tile"><div class="note">Checking…</div></div>` +
+    `<div class="tile"><div class="note">Checking…</div></div>`;
+  const w = WMO[o.code] || ["", ""], icon = o.is_day === 0 && w[2] ? w[2] : w[1];
+  const line = x => `<div class="note">${x}</div>`;
+  // No feels-like on the tile, wind only when high, no high/low line; plots in hover boxes (user, 2026-12-09).
+  const high = o.wind_mph != null && (o.wind_mph >= HIGH_WIND || (o.gust_mph || 0) >= HIGH_GUST);
+  const wind = high ? line(`<span class="s-warn">High wind</span> ${Math.round(o.wind_mph)}${o.gust_mph >= o.wind_mph + 10 ? `, gusts ${Math.round(o.gust_mph)}` : ""} mph`) : "";
+  const hs = o.hours || {}, tm = (hs.time || []).map(t => new Date(t).getTime());
+  const ser = k => tm.map((t, i) => [t, (hs[k] || [])[i]]);
+  let pop = "";
+  if (tm.length) {
+    pop = `<div class="pop"><p class="k">Today, °F</p>` + miniPlot([{pts: ser("temp"), color: "var(--series-1)", label: "Temperature"},
+      {pts: ser("feels"), color: "var(--warn)", dash: "4 3", label: "Feels like"}], {ysuf: "°"});
+    if (high) pop += `<p class="k" style="margin-top:8px">Wind today, mph</p>` + miniPlot([{pts: ser("wind"), color: "var(--series-1)", label: "Wind"},
+      {pts: ser("gust"), color: "var(--crit)", dash: "4 3", label: "Gusts"}], {ymin: 0});
+    pop += `</div>`;
+  }
+  const now = `<div class="tile${pop ? " has-pop" : ""}"><div class="value">${Math.round(o.temp_f)}°F</div>` +
+    line(`${icon} ${esc(w[0])}`) + wind + pop + `</div>`;
+  const r = o.rain, rh = o.rain_hours || {};
+  let rpop = "";
+  if (r && !r.none && (rh.time || []).length)
+    rpop = `<div class="pop"><p class="k">Chance of rain, next 36 hours</p>` +
+      miniPlot([{pts: rh.time.map((t, i) => [new Date(t).getTime(), rh.prob[i]]), color: "var(--series-1)", label: "Chance", fill: true}],
+        {ymin: 0, ymax: 100, ysuf: "%", ref: RAIN_PROB_LINE}) + `</div>`;
+  return now + `<div class="tile${rpop ? " has-pop" : ""}">${rainValue(r, o.precip_in)}${rpop}</div>`;
+}
+const HIGH_WIND = 20, HIGH_GUST = 30, RAIN_PROB_LINE = 40;   // mph; % (the server's RAIN_PROB)
+// Small line plot for hover boxes: series [{pts: [[ms, v]], color, dash, label, fill}], hours on x, a "now" line.
+function miniPlot(series, o = {}) {
+  const W = 296, H = 132, m = {l: 30, r: 6, t: 8, b: 34};
+  const all = series.flatMap(s => s.pts.filter(p => p[1] != null));
+  if (!all.length) return "";
+  const xs = all.map(p => p[0]), x0 = Math.min(...xs), x1 = Math.max(...xs);
+  let y0 = o.ymin ?? Math.floor(Math.min(...all.map(p => p[1])) - 2), y1 = o.ymax ?? Math.ceil(Math.max(...all.map(p => p[1])) + 2);
+  if (y1 - y0 < 4) y1 = y0 + 4;
+  const iw = W - m.l - m.r, ih = H - m.t - m.b, X = t => m.l + (t - x0) / (x1 - x0 || 1) * iw, Y = v => m.t + ih - (v - y0) / (y1 - y0) * ih;
+  const step = [2, 5, 10, 20, 25, 50].find(s => (y1 - y0) / s <= 4) || 100;
+  let s = `<svg class="mini" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`;
+  for (let v = Math.ceil(y0 / step) * step; v <= y1; v += step)
+    s += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${m.l - 4}" y="${Y(v) + 4}" text-anchor="end">${v}${o.ysuf || ""}</text>`;
+  const hr1 = 3600e3;
+  for (let t = Math.ceil(x0 / hr1) * hr1; t <= x1; t += hr1) {   // label every 6 local hours
+    const dt = new Date(t); if (dt.getHours() % 6 || dt.getMinutes()) continue;
+    s += `<text x="${X(t)}" y="${H - m.b + 14}" text-anchor="middle">${dt.toLocaleTimeString("en-US", {hour: "numeric"}).replace(" ", "").toLowerCase()}</text>`;
+  }
+  if (o.ref != null) s += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(o.ref)}" y2="${Y(o.ref)}" stroke="var(--text-muted)" stroke-dasharray="2 3"/>`;
+  const nowT = Date.now();
+  if (nowT > x0 && nowT < x1) s += `<line x1="${X(nowT)}" x2="${X(nowT)}" y1="${m.t}" y2="${m.t + ih}" stroke="var(--text-muted)" stroke-width="1"/>` +
+    `<text x="${X(nowT)}" y="${m.t + 9}" text-anchor="middle" class="nowlbl">now</text>`;
+  for (const se of series) {
+    const p = se.pts.filter(q => q[1] != null); if (!p.length) continue;
+    const d = p.map((q, i) => (i ? "L" : "M") + X(q[0]).toFixed(1) + "," + Y(q[1]).toFixed(1)).join("");
+    if (se.fill) s += `<path d="${d}L${X(p[p.length - 1][0]).toFixed(1)},${Y(y0)}L${X(p[0][0]).toFixed(1)},${Y(y0)}Z" fill="var(--band)"/>`;
+    s += `<path d="${d}" fill="none" stroke="${se.color}" stroke-width="2" stroke-dasharray="${se.dash || ""}" stroke-linejoin="round"/>`;
+  }
+  let lx = m.l;
+  for (const se of series) {
+    s += `<line x1="${lx}" x2="${lx + 16}" y1="${H - 8}" y2="${H - 8}" stroke="${se.color}" stroke-width="2" stroke-dasharray="${se.dash || ""}"/>` +
+      `<text x="${lx + 20}" y="${H - 4}">${esc(se.label)}</text>`;
+    lx += 30 + se.label.length * 6.5;
+  }
+  return s + `</svg>`;
+}
+// Rain, next 36 hours: the first stretch with a 40 %+ chance of rain or snow (chance only, user 2026-11-27).
+function rainValue(r, now_in) {
+  if (!r) return `<div class="value">–</div>`;
+  const day = d => { const t = new Date(), tm = new Date(Date.now() + 864e5);
+    return d.toDateString() === t.toDateString() ? "" : d.toDateString() === tm.toDateString() ? "tomorrow " :
+      d.toLocaleDateString("en-US", {weekday: "short"}) + " "; };
+  const h = d => d.toLocaleTimeString("en-US", {hour: "numeric"}).replace(" ", "\u202f");
+  const hr = d => day(d) + h(d);
+  if (r.none) { const u = new Date(r.until);
+    return `<div class="value">No Rain</div><div class="note">through ${day(u) ? day(u).trim() : "tonight"}${r.max >= 15 ? ` (≤ ${r.max}&nbsp;%)` : ""}</div>`; }
+  const st = new Date(r.start), en = new Date(new Date(r.end).getTime() + 3600e3);   // end of the last rainy hour
+  const kind = r.snow ? "Snow" : "Rain";
+  const when = st <= new Date() ? `now, until ${hr(en)}` : `${hr(st)}–${day(en) === day(st) ? h(en) : hr(en)}`;
+  return `<div class="value"><span class="s-info">${st <= new Date() ? kind + " now" : kind + " " + (day(st) ? day(st).trim() : "today")}</span></div>` +
+    `<div class="note">${when}</div><div class="note">${r.prob}&nbsp;% chance${r.inches >= 0.05 ? ` · ${r.inches} in` : ""}${now_in > 0 ? ` · ${now_in} in/h now` : ""}</div>`;
+}
+// This Mac: CPU load and memory pressure (user, 2026-12-09). Load colored by load per core; memory by macOS's pressure level.
+// Hovering either tile explains its color and lists the biggest users (user, 2026-12-09).
+function macTiles(d) {
+  const m = d.mac || {};
+  if (!m.load) return "";
+  const n = m.cpus || 1, [l1, l5, l15] = m.load, per = l1 / n;
+  const lc = per < 1 ? "s-good" : per < 2 ? "s-warn" : "s-crit";
+  const list = (xs, f) => xs && xs.length ? `<ul>${xs.map(f).join("")}</ul>` : "";
+  const trend = l1 < l15 * 0.7 ? "Falling: the 15-minute average is higher, so it is recovering." :
+    l1 > l15 * 1.3 ? "Rising: the last minute is busier than the last 15." : "Steady over the last 15 minutes.";
+  const why = per < 1 ? `Green: fewer tasks want the processor than this Mac has cores (${n}), so nothing has to wait.` :
+    per < 2 ? `Amber: ${l1} tasks want the processor and there are ${n} cores, so some wait their turn and things can lag a little.` :
+    `Red: ${l1} tasks want the processor, more than twice the ${n} cores, so most are waiting. Usually something is running flat out, or memory is so short that the Mac is busy swapping.`;
+  const cpuPop = `<div class="pop"><p>Load is the average number of tasks running or waiting for a processor core.</p><p>${why}</p>` +
+    `<p class="k">Green below ${n}, amber ${n}–${2 * n}, red above ${2 * n}. ${trend}</p>` +
+    (m.cpu_top && m.cpu_top.length ? `<p class="k">Busiest now (% of one core):</p>` + list(m.cpu_top, x => `<li>${esc(x.name)}: ${x.pct}%</li>`) : "") + `</div>`;
+  const PR = {normal: ["Normal", "s-good"], warning: ["Warning", "s-warn"], critical: ["Critical", "s-crit"]};
+  const [pv, pc] = PR[m.pressure] || [m.pressure || "?", ""];
+  const mwhy = {
+    normal: "Normal: there is enough memory for everything running; macOS isn't squeezing anything.",
+    warning: `Warning: the apps running want more memory than this Mac has, so macOS is compressing memory and moving some to disk (swap${m.swap_gb != null ? `, ${m.swap_gb} GB now` : ""}). Switching apps and loading pages can be slow.`,
+    critical: `Critical: memory has run out. macOS is swapping heavily${m.swap_gb != null ? ` (${m.swap_gb} GB on disk)` : ""} and apps will stall. Quit something big.`,
+  }[m.pressure] || "macOS didn't report a pressure level.";
+  const memPop = `<div class="pop right"><p>${mwhy}</p><p class="k">This is macOS's own measure, the same as the graph in Activity Monitor's Memory tab. ` +
+    `"${m.free_pct ?? "?"} % free" is how much memory macOS could free up without swapping.</p>` +
+    (m.mem_top && m.mem_top.length ? `<p class="k">Using the most memory:</p>` + list(m.mem_top, x => `<li>${esc(x.name)}: ${x.gb} GB</li>`) : "") + `</div>`;
+  return `<div class="tile has-pop"><div class="label">CPU load</div><div class="value"><span class="${lc}">${l1}</span></div>` +
+    `<div class="note">${n} cores · 5/15 min ${l5} / ${l15}</div>${cpuPop}</div>` +
+    `<div class="tile has-pop"><div class="label">Memory pressure</div><div class="value"><span class="${pc}">${pv}</span></div>` +
+    `<div class="note">${m.free_pct ?? "?"}&nbsp;% free${m.swap_gb != null ? ` · swap ${m.swap_gb} GB` : ""}</div>${memPop}</div>`;
+}
+// Claude usage (user, 2026-12-30): percent of the plan's weekly limit used, and whether at the current rate it runs out before
+// the week renews (red) or lasts (green; amber when it would end above 85 %). Hover: the week so far with the projection. Server: usage.py.
+function usageTile(d) {
+  const u = d.usage;
+  if (!u) return "";
+  const when = t => { const x = new Date(t), today = new Date().toDateString() === x.toDateString();
+    return (today ? "today" : x.toLocaleDateString("en-US", {weekday: "short"})) + " " +
+      x.toLocaleTimeString("en-US", {hour: "numeric", minute: "2-digit"}).replace(":00", "").toLowerCase(); };
+  const span = ms => { const h = Math.abs(ms) / 3600e3; return h < 1 ? Math.round(h * 60) + " min" : h < 48 ? Math.round(h) + " h" : Math.round(h / 24) + " days"; };
+  const head = `<div class="tile has-pop"><div class="label">Claude usage</div>`;
+  if (u.pct == null) return head + `<div class="note">${u.renewed ? "Week renewed; waiting for a reading" : esc(u.error || "No reading yet")}</div></div>`;
+  const out = u.pct >= 100, cls = out || u.short ? "s-crit" : u.at_reset_pct >= 85 ? "s-warn" : "s-good";
+  // compact (user, 2027-01-01): used% (left at renewal%), green, amber when little is left; red run-out time if before renewal
+  const extra = out ? "" : u.short ? ` <span class="s-crit" style="font-size:.6em">(${when(u.out_at)})</span>` :
+    ` <span class="${cls}">(${Math.max(0, Math.round(100 - u.at_reset_pct))}%)</span>`;
+  const note = `${out ? "Out · " : ""}renews ${when(u.resets_at)}`;
+  const why = out ? `The weekly limit is used up. It renews ${when(u.resets_at)}, in ${span(u.resets_at - Date.now())}.` :
+    u.short ? `Red: at the current rate the weekly limit runs out ${when(u.out_at)}, ${span(u.resets_at - u.out_at)} before it renews (${when(u.resets_at)}).` :
+    `${cls === "s-warn" ? "Amber" : "Green"}: at the current rate the week ends at about ${Math.min(u.at_reset_pct, 100)}% used, so it lasts until it renews ${when(u.resets_at)}` +
+      (u.out_at ? `; it would not run out until ${when(u.out_at)}.` : ".");
+  // plot: the week on x (start to renewal), 0-100 % on y, readings solid, projection dashed
+  const W = 320, H = 132, m = {l: 34, r: 8, t: 8, b: 20}, iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const X = t => m.l + (t - u.start) / (u.resets_at - u.start) * iw, Y = v => m.t + ih - Math.min(v, 100) / 100 * ih;
+  let s = `<svg class="mini" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`;
+  for (const v of [0, 50, 100]) s += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${m.l - 4}" y="${Y(v) + 4}" text-anchor="end">${v}%</text>`;
+  const day = new Date(u.start); day.setHours(24, 0, 0, 0);
+  for (let t = day.getTime(); t < u.resets_at; t += 86400e3) {
+    s += `<line x1="${X(t)}" x2="${X(t)}" y1="${m.t}" y2="${m.t + ih}" stroke="var(--grid)"/>`;
+    if (t + 43200e3 < u.resets_at) s += `<text x="${X(t + 43200e3)}" y="${H - 6}" text-anchor="middle">${new Date(t).toLocaleDateString("en-US", {weekday: "short"})}</text>`;
+  }
+  const pts = [[u.start, 0], ...(u.pts || [])], last = pts[pts.length - 1], few = (u.pts || []).length < 2;
+  s += `<path d="${pts.map((q, i) => (i ? "L" : "M") + X(q[0]).toFixed(1) + "," + Y(q[1]).toFixed(1)).join("")}" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linejoin="round"${few ? ` stroke-dasharray="1 3"` : ""}/>`;
+  if (!out) {
+    const end = u.short ? [u.out_at, 100] : [u.resets_at, u.at_reset_pct];
+    s += `<line x1="${X(last[0])}" y1="${Y(last[1])}" x2="${X(end[0])}" y2="${Y(end[1])}" stroke="var(--${u.short ? "crit" : "good"})" stroke-width="2" stroke-dasharray="4 3"/>`;
+    if (u.short) s += `<circle cx="${X(end[0])}" cy="${Y(100)}" r="3" fill="var(--crit)"/>`;
+  }
+  s += `<circle cx="${X(last[0])}" cy="${Y(last[1])}" r="3" fill="var(--series-1)"/></svg>`;
+  const pop = `<div class="pop right"><p>${why}</p><p class="k">Tile: used now (left at renewal).</p>${s}` +
+    `<p class="k" style="margin-top:6px">Rate: ${u.rate_per_day}% a day over ${esc(u.basis)}` + (u.basis.startsWith("this") ? "" : ` (this week's average: ${u.week_avg_per_day}% a day)`) + `. ` +
+    `Solid: readings every 30 minutes${few ? " (dotted until there are more)" : ""}. Dashed: where that rate leads.</p>` +
+    ((u.scopes || []).length ? `<p class="k">${u.scopes.map(x => `${esc(x.name)} weekly limit: ${Math.round(x.pct)}% used`).join(" · ")}</p>` : "") +
+    `<p class="k">Weekly limit, all models together. Read ${span(Date.now() - u.t)} ago${u.error ? ` · <span class="err">${esc(u.error)}</span>` : ""}.</p></div>`;
+  return head + `<div class="value"><span class="${cls}">${Math.round(u.pct)}%</span>${extra}</div><div class="note">${note}</div>${pop}</div>`;
+}
+// API credit (user, 2026-12-31): dollars of API credit left on the Claude Console and when that credit expires (the plan grants a
+// new amount each billing month). Read from the Console's billing page every 3 hours (server: apicredit.py). Hover: each grant.
+function creditTile(d) {
+  const c = d.apicredit;
+  if (!c) return "";
+  const head = `<div class="tile has-pop"><div class="label">API credit</div>`;
+  if (c.left == null) return head + `<div class="note"><span class="err">${esc(c.error || "No reading yet")}</span></div></div>`;
+  const money = v => "$" + (v % 1 ? v.toFixed(2) : v.toFixed(0)), day = t => new Date(t).toLocaleDateString("en-US", {month: "short", day: "numeric"});
+  const full = t => new Date(t).toLocaleString("en-US", {weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
+  const frac = c.of ? c.left / c.of : 1, cls = c.left <= 0 ? "s-crit" : frac < 0.2 ? "s-warn" : "s-good";
+  const ago = (() => { const h = (Date.now() - c.t) / 3600e3; return h < 1 ? Math.round(h * 60) + " min" : h < 48 ? Math.round(h) + " h" : Math.round(h / 24) + " days"; })();
+  const pop = `<div class="pop right">` + (c.grants.length ? c.grants.map(g => `<p><b>${esc(g.name)}</b>: ${money(g.left)} of ${money(g.of)} left, expires ${full(g.expires)}.</p>` +
+      (g.applies ? `<p class="k">Pays for: ${esc(g.applies)}.</p>` : "")).join("") : `<p>No promotional credit on the account now.</p>`) +
+    (c.purchased ? `<p>Purchased credit: ${money(c.purchased)}.</p>` : "") +
+    `<p class="k">Each month's credit is separate: what is left at the expiry date is lost, and the plan grants a new amount for the next month.</p>` +
+    `<p class="k">From the <a href="${esc(c.url)}" target="_blank" rel="noopener">Console billing page</a>, read ${ago} ago${c.error ? ` · <span class="err">${esc(c.error)}</span>` : ""}.</p></div>`;
+  return head + `<div class="value"><span class="${cls}">${money(c.left)}</span></div>` +
+    `<div class="note">${c.of ? `of ${money(c.of)} · ` : ""}${c.expires ? `expires ${day(c.expires)}` : "no expiry"}</div>${pop}</div>`;
+}
+// The first table of the publication plan (server: plan.py).
+function planCard(d) {
+  const p = d.plan || {};
+  if (p.error) { $("plan").innerHTML = `<h2>Publication plan</h2><div class="empty">${esc(p.error)}</div>`; return; }
+  const why = p.header.findIndex(h => /^why/i.test(h));
+  $("plan").innerHTML = `<h2>${esc(p.title)}</h2>` + (p.intro ? `<p>${esc(p.intro)}</p>` : "") +
+    `<table><thead><tr>${p.header.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
+    p.rows.map(r => `<tr>${r.map((c, i) => `<td${i === why ? ' class="why"' : ""}>${esc(c)}</td>`).join("")}</tr>`).join("") +
+    `</tbody></table>` + (p.note ? `<div class="foot">${esc(p.note)}</div>` : "");
+}
+async function load() {
+  try {
+    const d = await (await fetch("/api/data", {cache: "no-store"})).json();
+    $("meta").textContent = `Updated ${new Date(d.now).toLocaleString("en-US", {weekday: "short", hour: "numeric", minute: "2-digit"})} · refreshes every 5 minutes` +
+      (d.place ? ` · weather for ${d.place}` : "");
+    $("tiles").innerHTML = weatherTile(d) + macTiles(d) + usageTile(d) + creditTile(d);
+    planCard(d);
+  } catch (e) { $("meta").textContent = "Couldn't reach the console server: " + e; }
+}
+load();
+setInterval(load, 5 * 60e3);
+setTimeout(load, 20e3);   // the first weather reading arrives a little after the server starts
+// Hover boxes stay inside the window: slide sideways (or up) by however much would be cut off (user, 2026-12-24).
+document.addEventListener("mouseover", e => {
+  const at = e.target.closest && e.target.closest(".tile.has-pop, .rt"), pop = at && (at.matches(".rt") ? at.parentElement : at).querySelector(".pop");
+  if (!pop || at.contains(e.relatedTarget)) return;
+  pop.style.transform = ""; pop.style.maxWidth = (document.documentElement.clientWidth - 16) + "px";
+  const r = pop.getBoundingClientRect(), W = document.documentElement.clientWidth, H = innerHeight;
+  const dx = Math.max(8 - r.left, Math.min(0, W - 8 - r.right)); let dy = Math.max(8 - r.top, Math.min(0, H - 8 - r.bottom));
+  const top = at.getBoundingClientRect().top;   // a paper's box opens above its title when there is no room below
+  if (at.matches(".rt") && dy < 0 && top - 6 - r.height >= 8) dy = top - 6 - r.bottom;
+  if (dx || dy) pop.style.transform = `translate(${dx}px, ${Math.min(dy, 0)}px)`;
+});
+</script>
+</body>
+</html>
